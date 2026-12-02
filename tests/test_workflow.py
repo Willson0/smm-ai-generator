@@ -4,16 +4,16 @@ from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 from aiohttp.test_utils import TestClient, TestServer
 
 from smm.bot import Bot, choice
-from smm.media import ffmpeg, font_path, prepare_reference, probe
+from smm.media import edit_video, ffmpeg, font_path, prepare_reference, probe
 from smm.models import payload
 from smm.pipeline import Pipeline
-from smm.providers import Kie
+from smm.providers import Kie, ServiceError
 from smm.report import application
 from smm.storage import Storage
 
@@ -137,6 +137,24 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 404)
         await self.bot.show(job)
         self.assertIn(f"https://studio.example.com/r/{job_id}/", self.telegram.send.await_args.args[1])
+
+    async def test_missing_video_duration_has_actionable_error(self):
+        for duration in (None, "N/A", "NaN"):
+            with self.subTest(duration=duration):
+                info = {"format": {"duration": duration}, "streams": [{"codec_type": "video"}]}
+                with patch("smm.media.probe", new=AsyncMock(return_value=info)):
+                    with self.assertRaisesRegex(ServiceError, "определить длительность"):
+                        await edit_video(self.root, self.root, VARIANT, "hook", None)
+
+    async def test_invalid_video_logs_ffprobe_diagnostics(self):
+        if not which("ffprobe"):
+            self.skipTest("Установите FFprobe для проверки диагностики.")
+        (self.root / "generated.mp4").write_bytes(b"invalid mp4")
+        with self.assertLogs("smm.process", level="WARNING") as logs:
+            with self.assertRaisesRegex(ServiceError, "ffprobe"):
+                await probe(self.root, "generated.mp4")
+        self.assertIn(self.root.name, logs.output[0])
+        self.assertIn("generated.mp4", logs.output[0])
 
     async def test_schedule_and_ambiguous_submission(self):
         self.store.put("schedules", {"11:22:3": {"chat": 11, "owner": 22, "thread": 3, "hours": 6,

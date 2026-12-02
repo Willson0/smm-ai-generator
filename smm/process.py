@@ -1,9 +1,14 @@
 import asyncio
+import logging
 import os
 import signal
+from pathlib import Path
 from shutil import which
 
 from .providers import ServiceError
+
+
+LOG = logging.getLogger(__name__)
 
 
 def tool_environment():
@@ -14,17 +19,22 @@ def tool_environment():
     return {name: os.environ[name] for name in names if name in os.environ}
 
 
-async def run(command, *, timeout, cwd=None, input_text=None, discard=False, merge_stderr=False):
+async def run(command, *, timeout, cwd=None, input_text=None, discard=False, merge_stderr=False, log_stderr=False):
     if not which(command[0]):
         raise ServiceError(f"Команда {command[0]} недоступна на сервере.")
+    stderr = asyncio.subprocess.DEVNULL
+    if merge_stderr:
+        stderr = asyncio.subprocess.STDOUT
+    elif log_stderr:
+        stderr = asyncio.subprocess.PIPE
     process = await asyncio.create_subprocess_exec(
         *command, cwd=cwd, env=tool_environment(), start_new_session=True,
         stdin=asyncio.subprocess.PIPE if input_text is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL if discard else asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT if merge_stderr else asyncio.subprocess.DEVNULL,
+        stderr=stderr,
     )
     try:
-        stdout, _ = await asyncio.wait_for(
+        stdout, error_output = await asyncio.wait_for(
             process.communicate(input_text.encode() if input_text is not None else None), timeout
         )
     except (TimeoutError, asyncio.CancelledError) as error:
@@ -37,5 +47,9 @@ async def run(command, *, timeout, cwd=None, input_text=None, discard=False, mer
             raise
         raise ServiceError(f"{command[0]} не завершился за отведённое время.") from None
     if process.returncode:
+        if log_stderr and error_output:
+            message = error_output[-1500:].decode(errors="replace").strip()
+            job_id = Path(cwd).name if cwd else "—"
+            LOG.warning("%s, задача %s, код %s — %r", command[0], job_id, process.returncode, message)
         raise ServiceError(f"{command[0]} завершился с кодом {process.returncode}.")
     return stdout.decode(errors="replace") if stdout else ""

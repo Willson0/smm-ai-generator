@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 from shutil import which
 from textwrap import fill
@@ -38,14 +39,14 @@ def font_path(configured):
 async def ffmpeg(workspace, *args):
     return await run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args],
-        cwd=workspace, timeout=300, discard=True,
+        cwd=workspace, timeout=300, discard=True, log_stderr=True,
     )
 
 
 async def probe(workspace, filename):
     output = await run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
-         "-of", "json", *SAFE_INPUT, filename], cwd=workspace, timeout=25,
+         "-of", "json", *SAFE_INPUT, filename], cwd=workspace, timeout=25, log_stderr=True,
     )
     info = json.loads(output)
     if not any(stream["codec_type"] == "video" for stream in info.get("streams", [])):
@@ -118,8 +119,11 @@ def hook_image(path, text, font_path):
 
 async def edit_video(workspace, destination, variant, edit, font):
     info = await probe(workspace, "generated.mp4")
-    seconds = float(info.get("format", {}).get("duration", 0))
-    if seconds <= 0:
+    try:
+        seconds = float(info.get("format", {}).get("duration"))
+    except (TypeError, ValueError):
+        seconds = 0
+    if not math.isfinite(seconds) or seconds <= 0:
         raise ServiceError("Не удалось определить длительность сгенерированного MP4.")
     start = min(variant["trim_start"], seconds * 0.15)
     end = min(variant["trim_end"], seconds * 0.15)

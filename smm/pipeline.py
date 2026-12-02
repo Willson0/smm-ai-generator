@@ -2,6 +2,7 @@ import asyncio
 import logging
 import shutil
 import time
+import traceback
 
 from .media import edit_video, prepare_reference, social_media
 from .models import MODELS, compatible, payload
@@ -32,9 +33,16 @@ class Pipeline:
             try:
                 await getattr(self, job["stage"])(job)
             except ServiceError as error:
+                if job["stage"] == "finish":
+                    LOG.warning("Обработка результата Kie, задача %s — %s", job["id"], error)
                 self.storage.move(job, "failed", error=str(error), notify=True)
-            except Exception:
-                LOG.error("Сбой на этапе %s, задача %s", job["stage"], job["id"])
+            except Exception as error:
+                # The exception text and locals can contain a signed media URL.
+                location = " -> ".join(
+                    f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(error.__traceback__)
+                )
+                LOG.error("Сбой на этапе %s, задача %s — %s (%s)",
+                          job["stage"], job["id"], type(error).__name__, location)
                 current = self.storage.get(job["id"])
                 if current["stage"] == "submitting":
                     self.storage.move(current, "failed", error="Проверьте историю заданий Kie перед повторным запуском.",
@@ -162,8 +170,9 @@ class Pipeline:
         if not original.exists():
             try:
                 await download(self.session, data["result_url"], original, 250 * 1024 * 1024)
-            except ServiceError:
+            except ServiceError as error:
                 attempts = data.get("download_attempts", 0) + 1
+                LOG.warning("Скачивание результата Kie, задача %s, попытка %s — %s", job["id"], attempts, error)
                 if attempts < 3:
                     self.storage.move(job, "finish", delay=15, download_attempts=attempts)
                     return
