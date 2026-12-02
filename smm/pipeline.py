@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import shutil
 import time
 import traceback
@@ -7,14 +8,15 @@ import traceback
 from .kie_repair import (
     MAX_REPAIRS, corrected_request, describe_failed_request, known_repair, may_repair_error, redact_provider_error, repair_options,
 )
-from .media import assemble_story, edit_video, extract_story_frame, prepare_reference, probe, silent, social_media
+from .media import assemble_story, edit_video, extract_story_frame, prepare_reference, probe, review_strip, silent, social_media
 from .models import MODELS, compatible, duration, payload, voice_payload
 from .providers import ProviderRejected, ServiceError, download
 from .report import render
-from .story import DEFAULT_SCENES, archive, available_transitions, choose_model, shot_for_agent, shot_path
+from .story import DEFAULT_SCENES, archive, available_transitions, choose_model, narration_path, shot_for_agent, shot_path
 
 
 LOG = logging.getLogger(__name__)
+RETRY_STAGES = {"revise", "generate", "collect", "assemble", "check_story", "story_voice", "finish"}
 
 
 class Pipeline:
@@ -39,7 +41,7 @@ class Pipeline:
             except ServiceError as error:
                 if job["stage"] == "finish":
                     LOG.warning("Обработка результата Kie, задача %s — %s", job["id"], error)
-                retry = job["stage"] if job["stage"] in {"revise", "generate", "collect", "assemble", "finish"} else None
+                retry = job["stage"] if job["stage"] in RETRY_STAGES else None
                 self.storage.move(job, "failed", error=str(error), notify=True, retry_stage=retry)
             except Exception as error:
                 # The exception text and locals can contain a signed media URL.
@@ -53,7 +55,7 @@ class Pipeline:
                     self.storage.move(current, "failed", error="Проверьте историю заданий Kie перед повторным запуском.",
                                       notify=True)
                 else:
-                    retry = job["stage"] if job["stage"] in {"revise", "generate", "collect", "assemble", "finish"} else None
+                    retry = job["stage"] if job["stage"] in RETRY_STAGES else None
                     self.storage.move(job, "failed", error="Внутренняя ошибка на этапе обработки.",
                                       notify=True, retry_stage=retry)
 
@@ -125,7 +127,12 @@ class Pipeline:
         data = parent["data"]
         items = data.get("scenes")
         if items:
-            return items
+            if not data["variant"].get("timed_narration"):
+                return items
+            tracks = {track["scene"]: track for track in data.get("story_narration", []) if track["state"] == "ready"}
+            return [{**shot, "narration": tracks.get(index, {}).get("text", ""),
+                     "after": tracks.get(index, {}).get("after", shot.get("after", 0.5))}
+                    for index, shot in enumerate(items, 1)]
         target = shot_path(self.config.data, parent["id"], 1)
         if not target.is_file():
             url = data.get("result_url")
@@ -162,7 +169,7 @@ class Pipeline:
         plan = await self.codex.revision({
             "request": data["text"], "idea": original["idea"],
             "shots": [shot_for_agent(item) for item in items],
-            "montage": {key: original["variant"].get(key) for key in ("overlay", "payoff", "cards", "caption", "voiceover", "style", "audio", "muted")},
+            "montage": {key: original["variant"].get(key) for key in ("overlay", "payoff", "cards", "caption", "voiceover", "style", "audio", "muted", "timed_narration")},
             "edit": original["edit"], "max_scenes": getattr(self.config, "max_scenes", DEFAULT_SCENES),
             "models": {key: MODELS[key].kinds for key in self.config.kie_models},
             "available_transitions": available_transitions(self.config.kie_models),
@@ -182,8 +189,12 @@ class Pipeline:
         variant = {**original["variant"], **plan, "seconds": sum(shot["seconds"] for shot in shots), "shots": shots}
         needs_video = any(shot["action"] != "keep" for shot in shots)
         needs_voice = bool(variant.get("voiceover") and not silent(variant, edit))
+        if variant.get("timed_narration") and not silent(variant, edit):
+            saved = {track["scene"]: track["text"] for track in original.get("story_narration", []) if track["state"] == "ready"}
+            needs_voice = any(shot.get("narration") and shot["narration"] != saved.get(shot["source"]) for shot in shots)
         parent_voice = self.config.data / "sources" / parent["id"] / "voice.mp3"
-        if needs_voice and parent_voice.is_file() and variant["voiceover"] == original["variant"].get("voiceover"):
+        if (needs_voice and not variant.get("timed_narration") and parent_voice.is_file()
+                and variant["voiceover"] == original["variant"].get("voiceover")):
             await asyncio.to_thread(archive, parent_voice, workspace / "voice.mp3")
             needs_voice = False
         state = "confirm" if job["mode"] == "guided" and (needs_video or needs_voice) else "generate"
@@ -374,10 +385,130 @@ class Pipeline:
 
     async def assemble(self, job):
         data = job["data"]
-        await assemble_story(self.workspace(job), [
+        windows = await assemble_story(self.workspace(job), [
             (shot_path(self.config.data, job["id"], number), shot) for number, shot in enumerate(data["scenes"], 1)
         ])
-        self.storage.move(job, "finish", retry_stage=None)
+        stage = "check_story" if data["variant"].get("timed_narration") else "finish"
+        self.storage.move(job, stage, scene_windows=windows, retry_stage=None)
+
+    async def check_story(self, job):
+        data = job["data"]
+        variant = data["variant"]
+        windows = data["scene_windows"]
+        notes = []
+        reviewed = {}
+        if data.get("parent_id"):
+            reviewed = {number: (shot.get("narration", ""), shot.get("after", 0.5))
+                        for number, shot in enumerate(data["scenes"], 1)}
+        else:
+            samples = (0.12, 0.5, 0.82)
+            workspace = self.workspace(job)
+            frames = []
+            try:
+                for number, shot in enumerate(data["scenes"], 1):
+                    window = windows[number - 1]
+                    source = shot_path(self.config.data, job["id"], number)
+                    samples_for_scene = []
+                    for index, point in enumerate(samples, 1):
+                        frame = workspace / f"check-{number:02d}-{index}.jpg"
+                        offset = shot.get("trim_in", 0) + (window["end"] - window["start"]) * point
+                        await extract_story_frame(workspace, source, frame, offset=offset)
+                        samples_for_scene.append(frame)
+                    strip = workspace / f"review-{number:02d}.jpg"
+                    await asyncio.to_thread(review_strip, samples_for_scene, strip)
+                    frames.append(strip)
+                result = await self.codex.review_footage({
+                    "brief": data["text"], "idea": data["idea"], "overlay": variant.get("overlay", ""),
+                    "payoff": variant.get("payoff", ""), "samples": list(samples),
+                    "shots": [shot_for_agent(shot) for shot in data["scenes"]],
+                    "scene_windows": windows,
+                }, frames)
+                notes = [str(note).strip()[:250] for note in result["notes"][:5] if note]
+                for value in result["shots"]:
+                    number, frame = value["scene"], value["evidence_frame"]
+                    if 1 <= number <= len(windows) and frame in (1, 2, 3):
+                        shot = data["scenes"][number - 1]
+                        if shot.get("narration"):
+                            after = max(shot.get("after", 0.12), samples[frame - 1])
+                            reviewed[number] = (value["narration"].strip()[:140], after)
+                variant = {**variant, "overlay": result["overlay"].strip()[:75], "payoff": result["payoff"].strip()[:75]}
+            except (ServiceError, KeyError, TypeError, ValueError) as error:
+                LOG.warning("Проверка кадров, задача %s — %s", job["id"], type(error).__name__)
+                notes = ["Проверка сгенерированных кадров недоступна. Покадровая озвучка пропущена."]
+                reviewed = {}
+                variant = {**variant, "overlay": "", "payoff": ""}
+        tracks = []
+        if not silent(variant, data["edit"]):
+            for number, (line, after) in sorted(reviewed.items()):
+                if not re.search(r"[а-яё]", line, re.IGNORECASE):
+                    continue
+                window = windows[number - 1]
+                start = window["start"] + (window["end"] - window["start"]) * after + 0.12
+                if window["end"] - start <= 0.3:
+                    continue
+                tracks.append({"scene": number, "text": line, "after": after,
+                               "start": start, "end": window["end"], "state": "new"})
+        self.storage.move(job, "story_voice" if tracks else "finish", story_narration=tracks,
+                          story_review_notes=notes, variant=variant)
+
+    async def story_voice(self, job):
+        data = job["data"]
+        tracks = data["story_narration"]
+        index = next((index for index, item in enumerate(tracks)
+                      if item["state"] in {"new", "submitting", "polling"}), None)
+        if index is None:
+            self.storage.move(job, "finish")
+            return
+        track = tracks[index]
+        target = narration_path(self.config.data, job["id"], track["scene"])
+
+        def save(current, state, *, delay=0, **values):
+            tracks[index] = {**tracks[index], **values, "state": state}
+            return self.storage.move(current, "story_voice", delay=delay, story_narration=tracks)
+
+        if target.is_file():
+            save(job, "ready")
+        elif track["state"] == "submitting":
+            save(job, "skipped")
+        elif track["state"] == "new":
+            if data.get("parent_id"):
+                scene = data["scenes"][track["scene"] - 1]
+                parent = self.storage.get(data["parent_id"])
+                saved = next((item for item in parent["data"].get("story_narration", [])
+                              if item["scene"] == scene["source"] and item["text"] == track["text"]
+                              and item["state"] == "ready"), None)
+                if saved:
+                    source = narration_path(self.config.data, parent["id"], saved["scene"])
+                    if source.is_file():
+                        await asyncio.to_thread(archive, source, target)
+                        save(job, "ready")
+                        return
+            if save(job, "submitting"):
+                current = self.storage.get(job["id"])
+                try:
+                    task_id = await self.kie.submit(voice_payload(track["text"]))
+                except ServiceError:
+                    save(current, "skipped")
+                else:
+                    save(current, "polling", delay=3, task_id=task_id, deadline=time.time() + 180)
+        elif time.time() >= track["deadline"]:
+            save(job, "skipped")
+        else:
+            try:
+                record = await self.kie.record(track["task_id"])
+                state = record.get("state") if isinstance(record, dict) else None
+                if state == "success":
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    await download(self.session, self.kie.result_url(record), target, 10 * 1024 * 1024)
+            except ServiceError:
+                save(job, "polling", delay=10)
+                return
+            if state == "success":
+                save(job, "ready")
+            elif state == "fail":
+                save(job, "skipped")
+            else:
+                save(job, "polling", delay=6)
 
     async def start_voice(self, job):
         if not self.storage.move(job, "finish", voice_status="submitting"):
@@ -432,7 +563,8 @@ class Pipeline:
             await asyncio.to_thread(archive, original, shot_path(self.config.data, job["id"], 1))
         with_voice = False
         voice_note = data.get("voice_note", "")
-        if data["variant"].get("voiceover") and not silent(data["variant"], data["edit"]):
+        if (data["variant"].get("voiceover") and not data["variant"].get("timed_narration")
+                and not silent(data["variant"], data["edit"])):
             voice_status = data.get("voice_status")
             if voice_status is None:
                 if (workspace / "voice.mp3").is_file():
@@ -451,17 +583,23 @@ class Pipeline:
                 voice_note = "Запуск озвучки прервался до подтверждения Kie."
         public = self.config.data / "results" / job["id"]
         public.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tracks = data.get("story_narration", [])
+        timed_voice = [{**track, "path": narration_path(self.config.data, job["id"], track["scene"])}
+                       for track in tracks if track["state"] == "ready"]
         try:
-            video = await edit_video(workspace, public, data["variant"], data["edit"], self.font, with_voice=with_voice)
+            video = await edit_video(workspace, public, data["variant"], data["edit"], self.font,
+                                     with_voice=with_voice, timed_voice=timed_voice)
         except ServiceError as error:
-            if not with_voice:
+            if not with_voice and not timed_voice:
                 raise
             LOG.warning("Монтаж с озвучкой, задача %s — %s", job["id"], error)
             video = await edit_video(workspace, public, data["variant"], data["edit"], self.font)
             voice_note = "Не удалось добавить русскую озвучку при монтаже."
-        if video["voiceover"]:
+        if with_voice and video["voiceover"]:
             await asyncio.to_thread(archive, workspace / "voice.mp3",
                                     self.config.data / "sources" / job["id"] / "voice.mp3")
+        if not voice_note and len(video["voice_cues"]) < len(tracks):
+            voice_note = "Некоторые реплики пропущены: озвучка недоступна или не помещается в свою сцену."
         video["voice_note"] = voice_note
         render(job, public, video)
         self.storage.move(job, "done", notify=True, video=video)

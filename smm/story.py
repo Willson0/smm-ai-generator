@@ -15,6 +15,10 @@ def shot_path(root, job_id, number):
     return root / "sources" / job_id / f"scene-{number:02d}.mp4"
 
 
+def narration_path(root, job_id, scene):
+    return root / "sources" / job_id / f"narration-{scene:02d}.mp3"
+
+
 def archive(source, target):
     if target.is_file():
         return
@@ -50,5 +54,5 @@ def choose_model(enabled, kind, *preferred, first_frame=False):
 
 def shot_for_agent(shot):
     model = MODELS.get(shot.get("model"))
-    return {**{field: shot.get(field) for field in ("title", "prompt", "seconds", "actual_seconds", "join", "trim_in", "trim_out")},
+    return {**{field: shot.get(field) for field in ("title", "prompt", "seconds", "actual_seconds", "join", "trim_in", "trim_out", "beat", "narration", "after")},
             "model": model.name if model else None}

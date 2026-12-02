@@ -109,7 +109,9 @@
           {% if variant.overlay or variant.payoff %}<p>{{ variant.overlay }}{% if variant.overlay and variant.payoff %} → {% endif %}{{ variant.payoff }}</p>{% endif %}
           {% for card in variant.cards or [] %}<p>{{ card.start }}–{{ card.end }} с · {{ card.text }}</p>{% endfor %}
           {% endif %}
-          {% if video.voiceover %}<h3>Озвучка</h3><p>{{ variant.voiceover }}</p>{% endif %}
+          {% if video.voice_cues %}<h3>Озвучка по сценам</h3>
+          {% for cue in video.voice_cues %}<p>{{ cue.start }} с · {{ cue.text }}</p>{% endfor %}
+          {% elif video.voiceover %}<h3>Озвучка</h3><p>{{ variant.voiceover }}</p>{% endif %}
           {% if video.voice_note %}<p class="evidence">{{ video.voice_note }}</p>{% endif %}
         </section>
 
@@ -117,6 +119,7 @@
         <section class="panel">
           <h2>Сцены и исходные клипы</h2>
           {% if data.revision_note %}<p>{{ data.revision_note }}</p>{% endif %}
+          {% for note in data.story_review_notes or [] %}<p class="evidence">{{ note }}</p>{% endfor %}
           {% if data.parent_id %}<p><a href="../{{ data.parent_id }}/">Предыдущая версия</a></p>{% endif %}
           <ol class="sources">
             {% for shot in scenes %}

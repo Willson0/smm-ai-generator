@@ -1,6 +1,8 @@
 import shutil
 import time
 import unittest
+import wave
+from array import array
 from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
@@ -336,6 +338,71 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent["input"]["first_frame_url"], reference)
         self.assertEqual(sent["input"]["aspect_ratio"], "adaptive")
         self.assertEqual(self.store.get(job["id"])["data"]["scenes"], [{"task_id": "first"}])
+
+    async def test_story_review_places_narration_after_the_visible_event(self):
+        if not which("ffmpeg") or not which("ffprobe"):
+            self.skipTest("Установите FFmpeg для проверки синхронизации.")
+        self.pipeline.font = font_path("")
+        variant = {**VARIANT, "timed_narration": True, "audio": False, "trim_start": 0, "trim_end": 0,
+                   "voiceover": "Этот старый общий голос не должен звучать."}
+        shots = [
+            {"title": "Две чашки", "prompt": "The child sets two mugs on a quiet wooden table.", "model": "kling4",
+             "join": "cut", "beat": "Внук ставит две чашки.", "narration": "Дедушки больше нет.", "after": 0.1},
+            {"title": "Кресло", "prompt": "The camera reveals an empty chair beside the second mug.", "model": "kling4",
+             "join": "cut", "beat": "Внук замечает пустое кресло.", "narration": "Кресло пустое.", "after": 0.2},
+        ]
+        job = self.store.create(11, 22, "auto", {"text": "Грустная история про дедушку"})
+        self.store.move(job, "assemble", variant=variant, idea=IDEA, scenes=shots, edit="hook",
+                        model={"key": "kling4", "reason": "Детали"})
+        job_id = job["id"]
+        for number, color in enumerate(("red", "blue"), 1):
+            source = shot_path(self.config.data, job_id, number)
+            source.parent.mkdir(parents=True, exist_ok=True)
+            await ffmpeg(source.parent, "-f", "lavfi", "-i", f"color=c={color}:s=360x640:d=2.5:r=30",
+                         "-c:v", "libx264", source.name)
+        await ffmpeg(self.root, "-f", "lavfi", "-i", "sine=frequency=660:duration=0.45",
+                     "-c:a", "libmp3lame", "sample.mp3")
+        self.codex.review_footage = AsyncMock(return_value={
+            "shots": [{"scene": 1, "evidence_frame": 0, "narration": ""},
+                      {"scene": 2, "evidence_frame": 2, "narration": "Кресло пустое."}],
+            "overlay": "Две чашки", "payoff": "", "notes": ["Вступительная реплика раскрывала финал."],
+        })
+        self.kie.submit.return_value = "voice-by-scene"
+        self.kie.record.return_value = {"state": "success", "resultJson":
+                                       '{"resultUrls":["https://example.org/voice.mp3"]}'}
+
+        async def sample_download(_session, _url, target, _maximum):
+            shutil.copyfile(self.root / "sample.mp3", target)
+
+        with patch("smm.pipeline.download", side_effect=sample_download):
+            for stage in ("assemble", "check_story", "story_voice", "story_voice", "story_voice", "finish"):
+                await self.step(job_id, stage)
+        job = self.store.get(job_id)
+        self.assertEqual(job["stage"], "done")
+        self.assertEqual(len(self.codex.review_footage.await_args.args[1]), 2)
+        self.kie.submit.assert_awaited_once()
+        self.assertEqual(self.kie.submit.await_args.args[0]["input"]["text"], "Кресло пустое.")
+        [line] = job["data"]["video"]["voice_cues"]
+        self.assertEqual(line["scene"], 2)
+        self.assertGreater(line["start"], 3.75)
+        final = self.root / "results" / job_id
+        await ffmpeg(final, "-i", "video.mp4", "-vn", "-ac", "1", "-ar", "8000", str(self.root / "check.wav"))
+        with wave.open(str(self.root / "check.wav")) as audio:
+            samples = array("h", audio.readframes(audio.getnframes()))
+        self.assertLess(max(map(abs, samples[:int(3.65 * 8000)])), 60)
+        self.assertGreater(max(map(abs, samples[int(3.92 * 8000):int(4.2 * 8000)])), 500)
+
+    async def test_limits_command_shows_remaining_five_hour_usage(self):
+        self.bot.codex = SimpleNamespace(limits=AsyncMock(return_value={
+            "usedPercent": 37, "windowDurationMins": 300, "resetsAt": 1796300000,
+        }))
+        await self.bot.update({"update_id": 1, "message": {
+            "from": {"id": 22}, "chat": {"id": 11}, "text": "/limits",
+        }})
+        message = self.telegram.send.await_args.args[1]
+        self.assertIn("использовано 37%", message)
+        self.assertIn("осталось 63%", message)
+        self.assertIn("(ЕКБ)", message)
 
     async def test_missing_video_duration_has_actionable_error(self):
         for duration in (None, "N/A", "NaN"):

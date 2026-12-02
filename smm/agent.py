@@ -1,5 +1,8 @@
+import asyncio
 import json
+import os
 import re
+import signal
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .media import CUT_STYLES
 from .models import MODELS
-from .process import run
+from .process import run, tool_environment
 from .providers import ServiceError, https_url
 from .story import DEFAULT_SCENES, TRANSITIONS
 
@@ -30,17 +33,21 @@ KIE_FIX = obj(changes=array(obj(field=TEXT, value=TEXT)))
 INTEGER = {"type": "integer"}
 NUMBER = {"type": "number"}
 BOOLEAN = {"type": "boolean"}
-SHOT = obj(title=TEXT, prompt=TEXT, seconds=INTEGER, join=TEXT, model=TEXT)
+SHOT = obj(title=TEXT, prompt=TEXT, seconds=INTEGER, join=TEXT, model=TEXT,
+           beat=TEXT, narration=TEXT, after=NUMBER)
 REVISION_SHOT = obj(**SHOT["properties"], source=INTEGER, action=TEXT, trim_in=NUMBER, trim_out=NUMBER)
 CARD = obj(text=TEXT, start=NUMBER, end=NUMBER, position=TEXT)
 REVISION = obj(shots=array(REVISION_SHOT), overlay=TEXT, payoff=TEXT, cards=array(CARD),
-               caption=TEXT, voiceover=TEXT, style=TEXT, edit=TEXT, muted=BOOLEAN, audio=BOOLEAN, note=TEXT)
+               caption=TEXT, voiceover=TEXT, timed_narration=BOOLEAN, style=TEXT, edit=TEXT, muted=BOOLEAN,
+               audio=BOOLEAN, note=TEXT)
 VARIANT = obj(label=TEXT, prompt=TEXT, caption=TEXT, overlay=TEXT, payoff=TEXT, voiceover=TEXT, style=TEXT,
               seconds={"type": "integer"},
               audio=BOOLEAN, trim_start=NUMBER, trim_end=NUMBER, shots=array(SHOT))
 RUSSIAN = re.compile(r"[А-Яа-яЁё]")
 MODEL_OPTION = obj(key=TEXT, reason=TEXT)
 PROMPTS = obj(variants=array(VARIANT), models=array(MODEL_OPTION), edit=TEXT)
+FOOTAGE_REVIEW = obj(shots=array(obj(scene=INTEGER, evidence_frame=INTEGER, narration=TEXT)),
+                     overlay=TEXT, payoff=TEXT, notes=array(TEXT))
 
 
 def text(value, limit):
@@ -55,7 +62,12 @@ def parse_shot(value, *, first=False):
         raise ValueError("shot prompt too short")
     join = value["join"]
     model = value["model"]
+    after = max(0.1, min(0.9, float(value["after"])))
+    narration = text(value["narration"], 140)
     return {
+        "beat": text(value["beat"], 180),
+        "narration": narration if RUSSIAN.search(narration) else "",
+        "after": after,
         "title": text(value["title"], 55),
         "prompt": prompt,
         "seconds": max(3, min(15, int(value["seconds"]))),
@@ -121,6 +133,8 @@ class Codex:
             "аудиторию, когда локальных данных мало, и прямо отметь, где глобальный сигнал. "
             "Ссылки на бриф и приложенные кадры используй как референс композиции и действия. "
             "Оцени пригодность формата для первых двух секунд, развития действия и финальной развязки за 8–15 секунд. "
+            "Явный сюжет, герой и тон из брифа имеют приоритет. Если пользователь просит конкретную историю, "
+            "заимствуй из тренда только пригодный приём подачи и не подменяй сюжет. "
             "Выдай три разных концепции по убыванию релевантности. Укажи, какой поисковый запрос зрителя покрывает идея. "
             "В trend назови конкретный формат, дату или период, географию при наличии и основание для вывода. "
             "Подкрепи факты прямыми HTTPS-ссылками, подпиши наблюдаемое подтверждение. Если нет свежих доказательств, "
@@ -162,14 +176,19 @@ class Codex:
             "Если есть референс, опиши, какие детали сохранить, без @-ссылок и служебных тегов. "
             "overlay — хук до 40 знаков по-русски, payoff — финальная подсказка или результат до 40 знаков "
             "по-русски, отличающийся от хука. Монтаж наложит оба текста сам. "
-            "voiceover — русская речь до 240 знаков (примерно до двух слов в секунду итогового ролика), "
-            "без хэштегов и цифр; пустая строка для визуальной идеи, где речь мешает. "
+            "Общий voiceover оставляй пустым. Речь только внутри сцены в поле narration. "
+            "Одна короткая русская реплика, если она добавляет смысл. Не пересказывай предыдущие или будущие сцены. "
+            "after — доля сцены от 0.1 до 0.9, когда ключевое действие уже видно и реплика может начаться. "
+            "beat — конкретное видимое действие, которое меняет ситуацию и логически приводит к следующей сцене. "
             "caption — разговорная русская подпись до 280 знаков, одна естественная поисковая фраза по теме "
             "и 1–3 релевантных хэштега по необходимости. Избегай просьб накрутить реакции, нерелевантных тегов "
             "и обещаний вирусности. Не имитируй чужую музыку, лица и водяные знаки. "
             "style — dynamic для быстрого действия, natural для UGC и разговора, product для продукта и деталей. "
             "audio — нужен ли фоновый звук действия. trim_start обычно 0, trim_end не больше 0.3. "
             "edit: hook по умолчанию, mute при прямой просьбе о тишине. "
+            "Для истории начало ставит конкретный вопрос или знакомит с героем, затем происходит событие и только "
+            "в финале видимое последствие. Не начинай со спойлера. Для грустной истории дай паузу и реакцию, "
+            "выбери наблюдаемую деталь вместо морали и шаблонной трагедии. Следи за тем, кто, где и что делает. "
             "В shots распиши полную историю: 2–3 сцены, каждая отдельный английский визуальный промпт "
             "с первой и последней композицией, 4–8 секунд на сцену. Можно выдать одну сцену для одного действия "
             "или запрошенного короткого клипа. max_scenes из брифа задаёт максимум, а requested_scenes, если указан, "
@@ -186,6 +205,17 @@ class Codex:
                 {"key": key, "name": MODELS[key].name, "capability": MODELS[key].description,
                  "seconds": MODELS[key].seconds} for key in candidates
             ]}, PROMPTS,
+        )
+        result = await self.ask(
+            "Ты редактор истории перед платным рендером. Проверь черновик как раскадровку: можно ли восстановить "
+            "причинно-следственную связь, остался ли тот же герой и реквизит, показано ли событие, из которого "
+            "следует финал. Исправь несвязные сцены, хук со спойлером и реплики, которые опережают кадр. "
+            "Проверь, что реплика каждой сцены относится к уже показанному действию и помещается после after "
+            "примерно по два слова в секунду. При необходимости убери речь и оставь паузу. В первом кадре "
+            "покажи конкретное действие, а финальное событие и его последствия оставь в финальной сцене. "
+            "Сохрани тему, русский язык, запрошенное число сцен, допустимые стыки, модели и формат входного JSON. "
+            "Верни полный исправленный план из двух или трёх связных вариантов, лучший первым. Общий voiceover пустой.",
+            {"idea": idea, "brief": brief, "draft": result}, PROMPTS,
         )
         try:
             variants = []
@@ -209,8 +239,10 @@ class Codex:
                 option["style"] = style if style in CUT_STYLES else "natural"
                 localized = (option["label"], option["caption"], option["overlay"], option["payoff"])
                 if all(RUSSIAN.search(value) for value in localized) and len(option["prompt"]) >= 20:
-                    if not RUSSIAN.search(option["voiceover"]):
-                        option["voiceover"] = ""
+                    if not all(shot["beat"] for shot in option["shots"]):
+                        continue
+                    option["voiceover"] = ""
+                    option["timed_narration"] = True
                     variants.append(option)
             ranking = {}
             for entry in result["models"]:
@@ -244,6 +276,10 @@ class Codex:
             "результата; не проси рисовать плашки. join: cut, match по последнему кадру или motion по предыдущему видео. "
             "Выбирай только стыки, доступные в available_transitions. При отсутствии модели для видео выбирай regenerate "
             "вместо edit. На выходе 1–max_scenes сцен. Текст плашек, подпись, озвучка и note по-русски. "
+            "Для покадровой озвучки из montage.timed_narration сохраняй beat, narration и after исходных сцен, "
+            "если менеджер не просит менять речь. Если правка просит синхронизировать старую озвучку с кадрами, "
+            "установи timed_narration=true и разложи реплики по сценам, а общий voiceover оставь пустым. "
+            "В остальных случаях сохрани режим из montage.timed_narration. "
             "style: dynamic, natural, product. edit: hook, clean или mute. note коротко объясняет план менеджеру.",
             brief, REVISION, images,
         )
@@ -277,9 +313,70 @@ class Codex:
                 if copy and 0 <= start < end <= 120 and card["position"] in {"top", "center", "bottom"}:
                     cards.append({"text": copy, "start": start, "end": end, "position": card["position"]})
             return {**values, "style": style, "edit": edit, "audio": result["audio"] is True,
-                    "muted": result["muted"] is True, "cards": cards, "shots": shots}
+                    "muted": result["muted"] is True, "timed_narration": result["timed_narration"] is True,
+                    "cards": cards, "shots": shots}
         except (KeyError, TypeError, ValueError, OverflowError):
             raise ServiceError("Codex вернул неполный план правок. Уточните, что изменить в ролике.") from None
+
+    async def review_footage(self, brief, images):
+        return await self.ask(
+            "Проверь реальные кадры русскоязычной истории. Одно изображение на сцену. В каждом три кадра слева направо "
+            "в моменты из samples. scene — номер изображения с единицы. "
+            "Для каждой сцены верни номер scene, evidence_frame от 1 до 3, на котором нужное действие уже видно, "
+            "и narration, короткую реплику на русском после этого кадра. Если в плане narration пустая, сохрани паузу. "
+            "Если событие не видно или реплика "
+            "раскрывает будущее, поставь evidence_frame=0 и пустую строку. Не выдумывай переходы и действия "
+            "между кадрами. Сократи реплику до двух слов на секунду оставшегося времени. "
+            "Проверь, не выдаёт ли overlay финал и соответствует ли payoff последним кадрам. При необходимости "
+            "замени безопасной фразой или верни пустую строку. В notes объясни видимые несостыковки по-русски.",
+            brief, FOOTAGE_REVIEW, images,
+        )
+
+    async def limits(self):
+        process = None
+
+        async def reply(number):
+            while line := await process.stdout.readline():
+                message = json.loads(line)
+                if message.get("id") == number:
+                    if "result" not in message:
+                        break
+                    return message["result"]
+            raise ServiceError("Codex не вернул лимиты аккаунта.")
+
+        try:
+            async with asyncio.timeout(15):
+                process = await asyncio.create_subprocess_exec(
+                    *self.command(), "app-server", "--listen", "stdio://",
+                    env=tool_environment(), stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+
+                async def send(message):
+                    process.stdin.write((json.dumps(message) + "\n").encode())
+                    await process.stdin.drain()
+
+                await send({"id": 1, "method": "initialize", "params": {
+                    "clientInfo": {"name": "smm_studio", "version": "1.0.0"},
+                }})
+                await reply(1)
+                await send({"method": "initialized"})
+                await send({"id": 2, "method": "account/rateLimits/read"})
+                result = await reply(2)
+        except (OSError, ValueError, TimeoutError):
+            raise ServiceError("Не удалось прочитать лимиты Codex.") from None
+        finally:
+            if process and process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+        buckets = result.get("rateLimitsByLimitId") or {}
+        main = buckets.get("codex") or result.get("rateLimits") or {}
+        windows = [main.get("primary"), main.get("secondary")]
+        return next((window for window in windows if window and window.get("windowDurationMins") == 300), None)
 
     async def repair_kie(self, error, request, options):
         result = await self.ask(

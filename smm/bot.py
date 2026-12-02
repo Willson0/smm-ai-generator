@@ -22,6 +22,7 @@ STAGES = {
     "pick_prompt": "Выбор промпта", "pick_model": "Выбор модели", "pick_edit": "Выбор монтажа",
     "confirm": "Подтверждение запуска", "generate": "Подготовка к генерации",
     "submitting": "Запуск в Kie AI", "poll": "Генерация в Kie AI", "finish": "Монтаж и публикация",
+    "check_story": "Проверка сгенерированных сцен", "story_voice": "Озвучка по сценам",
     "repair": "Исправление запроса Kie AI", "revise": "План правок", "collect": "Сохранение сцены", "assemble": "Сборка сцен",
     "done": "Готово", "failed": "Ошибка", "cancelled": "Отменено",
 }
@@ -30,7 +31,7 @@ COMMANDS = {
     "auto": "Запустить автоматический режим", "guided": "Запустить режим по шагам",
     "story": "Создать историю из нескольких сцен", "edit": "Исправить готовый ролик",
     "jobs": "Последние задания", "schedule": "Настроить автозапуск",
-    "credits": "Баланс Kie AI", "id": "Показать ID Telegram",
+    "credits": "Баланс Kie AI", "limits": "Пятичасовой лимит Codex", "id": "Показать ID Telegram",
 }
 
 
@@ -69,11 +70,12 @@ def summary(data):
 
 
 class Bot:
-    def __init__(self, config, storage, telegram, kie):
+    def __init__(self, config, storage, telegram, kie, codex=None):
         self.config = config
         self.store = storage
         self.telegram = telegram
         self.kie = kie
+        self.codex = codex
 
     async def start(self):
         await self.telegram.call("getMe")
@@ -150,6 +152,8 @@ class Bot:
             await self.request_edit(chat, sender, thread, key, prefix, instruction, update["update_id"])
         elif command == "/jobs":
             await self.jobs(chat, sender, thread)
+        elif command == "/limits":
+            await self.send_limits(chat, thread)
         elif command == "/credits":
             try:
                 credits = await self.kie.credits()
@@ -173,6 +177,22 @@ class Bot:
                 else:
                     self.store.put(f"draft:{key}", brief)
                     await self.telegram.send(chat, "Материал получен. Как подготовить ролик?", self.mode_rows("draft"), thread)
+
+    async def limits_message(self, *, show_errors=False):
+        try:
+            window = await self.codex.limits()
+            if window is None:
+                return "Codex не сообщил пятичасовое окно для этого аккаунта." if show_errors else None
+            used = min(100, max(0, window["usedPercent"]))
+            message = f"Лимит Codex за 5 часов · использовано {used:g}% · осталось {100 - used:g}%."
+            if window.get("resetsAt"):
+                message += f"\nСброс — {self.time(window['resetsAt'])}."
+            return message
+        except (ServiceError, KeyError, TypeError, ValueError):
+            return "Не удалось получить лимиты Codex. Проверьте авторизацию и сетевой доступ." if show_errors else None
+
+    async def send_limits(self, chat, thread):
+        await self.telegram.send(chat, await self.limits_message(show_errors=True), thread=thread)
 
     @staticmethod
     def text_brief(text, thread):
@@ -286,6 +306,10 @@ class Bot:
         if len(values) == 4 and values[0] == "job" and ID_PATTERN.fullmatch(values[1]):
             job = self.store.get(values[1])
             if job and job["chat"] == chat and job["owner"] == sender:
+                if values[3] == "limits" and job["stage"] == "done":
+                    await self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
+                    await self.send_limits(chat, thread)
+                    return
                 if values[3] == "edit" and job["stage"] == "done" and job["data"].get("thread") == thread:
                     await self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
                     key = f"{chat}:{sender}:{thread or 0}"
@@ -427,9 +451,10 @@ class Bot:
         elif stage == "pick_prompt":
             for index, variant in enumerate(data["variants"], 1):
                 values.append(f'{index}. {variant["label"]} · {variant["seconds"]} с\n'
-                              f'{variant["prompt"][:650]}' + (f'\nОзвучка — {variant["voiceover"]}' if variant.get("voiceover") else ""))
+                              f'{variant["prompt"][:450]}' + (f'\nОзвучка — {variant["voiceover"]}' if variant.get("voiceover") else ""))
                 if variant.get("shots"):
-                    values.append(" → ".join(shot["title"] for shot in variant["shots"]))
+                    scenes = " → ".join(shot.get("beat") or shot["title"] for shot in variant["shots"])
+                    values.append(scenes[:500])
                 rows.append([button(f'{index}. {variant["label"]}', choice(job, str(index - 1)))])
         elif stage == "pick_model":
             for index, entry in enumerate(data["models"]):
@@ -453,7 +478,8 @@ class Bot:
                               for number, shot in enumerate(shots))
             else:
                 values.append("При запуске Kie AI спишет кредиты.")
-            if data["variant"].get("voiceover") and not silent(data["variant"], data["edit"]):
+            has_lines = data["variant"].get("voiceover") or any(shot.get("narration") for shot in shots or [])
+            if has_lines and not silent(data["variant"], data["edit"]):
                 values.append("Если понадобится новая озвучка, бот создаст отдельное задание Kie AI.")
             rows.append([button("Запустить генерацию", choice(job, "run"))])
         elif stage == "repair":
@@ -474,7 +500,13 @@ class Bot:
                 values.append(note)
             if self.config.public_url.startswith("https://"):
                 rows.append([{"text": "Открыть ролик и промпт", "url": url}])
+            values.extend(data.get("story_review_notes", [])[:2])
             rows.append([button("Исправить ролик", choice(job, "edit"))])
+            if self.codex:
+                limits = await self.limits_message()
+                if limits:
+                    values.append(limits)
+                rows.append([button("Лимит Codex", choice(job, "limits"))])
         elif stage == "failed":
             values.append(data.get("error", "Проверьте /jobs."))
             if resume_stage(data):

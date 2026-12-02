@@ -65,7 +65,7 @@ async def serve(config, check):
 
 async def run_services(config, storage, codex, telegram, kie, session, font):
     storage.recover()
-    bot = Bot(config, storage, telegram, kie)
+    bot = Bot(config, storage, telegram, kie, codex)
     await bot.start()
     runner = web.AppRunner(application(storage, config.data), access_log=None)
     await runner.setup()

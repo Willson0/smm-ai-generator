@@ -66,8 +66,8 @@ async def probe(workspace, filename):
     return info
 
 
-async def extract_story_frame(workspace, source, target, *, last=False, trim_out=0):
-    seek = ["-sseof", str(-0.5 - trim_out)] if last else []
+async def extract_story_frame(workspace, source, target, *, last=False, trim_out=0, offset=None):
+    seek = ["-sseof", str(-0.5 - trim_out)] if last else (["-ss", str(offset)] if offset is not None else [])
     limit = (["-t", "0.5"] if trim_out else []) if last else ["-frames:v", "1"]
     await ffmpeg(workspace, *seek, *SAFE_INPUT, str(source), *limit, "-map", "0:v:0",
                  "-vf", "scale=720:1280:force_original_aspect_ratio=increase:force_divisible_by=2,"
@@ -77,8 +77,17 @@ async def extract_story_frame(workspace, source, target, *, last=False, trim_out
         raise ServiceError("FFmpeg не смог извлечь опорный кадр сцены.")
 
 
+def review_strip(frames, output):
+    strip = Image.new("RGB", (1080, 640))
+    for index, frame in enumerate(frames):
+        with Image.open(frame) as source:
+            strip.paste(source.resize((360, 640), Image.Resampling.LANCZOS), (360 * index, 0))
+    strip.save(output, quality=86)
+
+
 async def assemble_story(workspace, shots):
-    inputs, filters, segments = [], [], []
+    inputs, filters, segments, windows = [], [], [], []
+    clock = 0.0
     has_audio = False
     for index, (path, shot) in enumerate(shots):
         info = await probe(workspace, str(path))
@@ -92,13 +101,17 @@ async def assemble_story(workspace, shots):
         end = seconds - shot.get("trim_out", 0)
         if end - start < 0.3:
             raise ServiceError(f"Обрезка оставляет меньше 0,3 с в сцене {index + 1}.")
+        frames = max(1, round((end - start) * 30))
+        length = frames / 30
+        windows.append({"start": clock, "end": clock + length})
+        clock += length
         inputs.extend(("-threads", "2", *SAFE_INPUT, str(path)))
         filters.append(
             f"[{index}:v:0]trim=start={start}:end={end},setpts=PTS-STARTPTS,"
             "scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2,"
-            f"crop=1080:1920,setsar=1,fps=30,format=yuv420p[v{index}]"
+            f"crop=1080:1920,setsar=1,fps=30,tpad=stop_mode=clone:stop_duration=0.2,"
+            f"trim=end_frame={frames},format=yuv420p[v{index}]"
         )
-        length = end - start
         if any(stream["codec_type"] == "audio" for stream in info["streams"]):
             has_audio = True
             audio = (f"[{index}:a:0]atrim=start={start}:end={end},asetpts=PTS-STARTPTS,"
@@ -115,6 +128,7 @@ async def assemble_story(workspace, shots):
                  "-map", "[video]", *audio_options, "-c:v", "libx264", "-threads:v", "2",
                  "-preset", "fast", "-crf", "16", "-movflags", "+faststart", "story.tmp.mp4")
     (workspace / "story.tmp.mp4").replace(workspace / "generated.mp4")
+    return windows
 
 
 async def social_media(url, workspace):
@@ -197,10 +211,10 @@ def video_graph(filters, profile, seconds):
     ]
 
 
-async def voice_duration(workspace):
+async def voice_duration(workspace, filename="voice.mp3"):
     output = await run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", *SAFE_AUDIO_INPUT, "voice.mp3"],
+         "-of", "default=noprint_wrappers=1:nokey=1", *SAFE_AUDIO_INPUT, filename],
         cwd=workspace, timeout=25, log_stderr=True,
     )
     try:
@@ -216,7 +230,7 @@ def silent(variant, edit):
     return edit == "mute" or variant.get("muted", False)
 
 
-async def edit_video(workspace, destination, variant, edit, font, *, with_voice=False):
+async def edit_video(workspace, destination, variant, edit, font, *, with_voice=False, timed_voice=()):
     info = await probe(workspace, "generated.mp4")
     try:
         seconds = float(info.get("format", {}).get("duration"))
@@ -260,11 +274,36 @@ async def edit_video(workspace, destination, variant, edit, font, *, with_voice=
             input_index += 1
     has_audio = any(stream["codec_type"] == "audio" for stream in info["streams"])
     muted = silent(variant, edit)
+    rendered_cues = []
+    voice_inputs = []
+    if not muted:
+        for cue in timed_voice:
+            delay = max(0.12, cue["start"] - start)
+            window = min(seconds_out, cue["end"] - start) - delay - 0.12
+            if window <= 0.2:
+                continue
+            try:
+                speed = max(1, (await voice_duration(workspace, str(cue["path"]))) / window)
+            except ServiceError:
+                continue
+            if speed > 1.33:
+                continue
+            args.extend((*SAFE_AUDIO_INPUT, str(cue["path"])))
+            label = f"[speech{input_index}]"
+            graph.append(f"[{input_index}:a]atempo={speed:.5f},atrim=duration={window:.3f},"
+                         f"aformat=sample_rates=48000:channel_layouts=stereo,adelay={round(delay * 1000)}:all=1{label}")
+            voice_inputs.append(label)
+            rendered_cues.append({"scene": cue["scene"], "text": cue["text"], "start": round(delay, 2)})
+            input_index += 1
     with_voice = with_voice and not muted
-    if with_voice:
+    if voice_inputs:
+        graph.append(f"{''.join(voice_inputs)}amix=inputs={len(voice_inputs)}:normalize=0,apad[voice]")
+        with_voice = True
+    elif with_voice:
         speed = max(1, (await voice_duration(workspace)) / max(0.1, seconds_out - 0.22))
         args.extend((*SAFE_AUDIO_INPUT, "voice.mp3"))
         graph.append(f"[{input_index}:a]atempo={speed:.5f},adelay=120:all=1,apad[voice]")
+    if with_voice:
         if has_audio and variant["audio"]:
             graph.extend(("[0:a:0]volume=0.25,apad[ambience]",
                           "[voice][ambience]amix=inputs=2:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[sound]"))
@@ -292,5 +331,5 @@ async def edit_video(workspace, destination, variant, edit, font, *, with_voice=
     return {"seconds": round(float(edited_info["format"]["duration"]), 2),
             "bytes": (destination / "video.mp4").stat().st_size,
             "audio": any(stream["codec_type"] == "audio" for stream in edited_info["streams"]),
-            "voiceover": with_voice,
+            "voiceover": with_voice, "voice_cues": rendered_cues,
             "trim_start": round(start, 2), "trim_end": round(end, 2)}

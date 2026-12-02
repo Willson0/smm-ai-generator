@@ -6,7 +6,7 @@ from contextlib import contextmanager
 
 
 WAITING = {"pick_idea", "pick_prompt", "pick_model", "pick_edit", "confirm"}
-STEPS = ("research", "prompts", "revise", "generate", "repair", "poll", "collect", "assemble", "finish")
+STEPS = ("research", "prompts", "revise", "generate", "repair", "poll", "collect", "assemble", "check_story", "story_voice", "finish")
 
 
 class Storage:
