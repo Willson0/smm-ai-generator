@@ -1,3 +1,4 @@
+import shutil
 import time
 import unittest
 from pathlib import Path
@@ -11,7 +12,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from smm.bot import Bot, choice
 from smm.media import edit_video, ffmpeg, font_path, prepare_reference, probe
-from smm.models import payload
+from smm.models import DEFAULT_MODELS, compatible, payload
 from smm.pipeline import Pipeline
 from smm.providers import Kie, ServiceError
 from smm.report import application
@@ -142,6 +143,49 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         await self.bot.show(job)
         self.assertIn(f"https://studio.example.com/r/{job_id}/", self.telegram.send.await_args.args[1])
 
+    async def test_localized_video_polls_voice_once_and_finishes_with_audio(self):
+        if not which("ffmpeg") or not which("ffprobe"):
+            self.skipTest("Установите FFmpeg для проверки озвучки.")
+        self.pipeline.font = font_path("")
+        self.config.kie_models = DEFAULT_MODELS
+        variant = {**VARIANT, "style": "dynamic", "payoff": "Сделайте глоток", "voiceover": "Вот так звучит утро."}
+        self.codex.prompts.return_value = ([variant, variant], [{"key": "kling4", "reason": "Детали в 1080p"}], "hook")
+        self.kie.submit.side_effect = ["video-task", "voice-task"]
+        self.kie.record.side_effect = [
+            {"state": "success", "resultJson": '{"resultUrls":["https://example.org/video.mp4"]}'},
+            {"state": "generating"},
+            {"state": "success", "resultJson": '{"resultUrls":["https://example.org/voice.mp3"]}'},
+        ]
+        job = self.store.create(11, 22, "auto", {"text": "Кофе"})
+        job_id = job["id"]
+        for stage in ("research", "prompts", "generate", "poll"):
+            await self.step(job_id, stage)
+
+        workspace = self.pipeline.workspace(job)
+        await ffmpeg(workspace, "-f", "lavfi", "-i", "testsrc2=s=320x480:r=24:d=3",
+                     "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                     "-c:v", "libx264", "-c:a", "aac", "-shortest", "generated.mp4")
+        await ffmpeg(workspace, "-f", "lavfi", "-i", "sine=frequency=660:duration=2",
+                     "-c:a", "libmp3lame", "sample.mp3")
+
+        async def sample_download(_session, _url, target, _maximum):
+            shutil.copyfile(workspace / "sample.mp3", target)
+
+        with patch("smm.pipeline.download", side_effect=sample_download):
+            for _ in range(4):
+                await self.step(job_id, "finish")
+        job = self.store.get(job_id)
+        self.assertEqual(job["stage"], "done")
+        self.assertTrue(job["data"]["video"]["voiceover"])
+        self.assertEqual(job["data"]["voice_task_id"], "voice-task")
+        self.assertEqual(self.kie.submit.await_count, 2)
+        requests = [call.args[0] for call in self.kie.submit.await_args_list]
+        self.assertEqual(requests[0]["input"]["resolution"], "1080p")
+        self.assertEqual(requests[1]["input"]["language_code"], "ru")
+        report = (self.root / "results" / job_id / "index.html").read_text()
+        self.assertIn("Русская озвучка", report)
+        self.assertIn(variant["payoff"], report)
+
     async def test_missing_video_duration_has_actionable_error(self):
         for duration in (None, "N/A", "NaN"):
             with self.subTest(duration=duration):
@@ -183,3 +227,13 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wan["video_urls"], [ref])
         self.assertEqual(wan["duration"], "10")
         self.assertEqual(payload("kling", VARIANT, "image", ref)["input"]["image_urls"], [ref])
+        self.assertEqual(compatible(DEFAULT_MODELS, "video"), ["seedance25", "kling4ref"])
+        seed25 = payload("seedance25", VARIANT, "video", ref)["input"]
+        self.assertEqual(seed25["omni_reference_task_type"], "reference")
+        self.assertEqual(seed25["resolution"], "1080p")
+        kling = payload("kling4", VARIANT, "image", ref)["input"]
+        self.assertEqual(kling["first_frame_url"], ref)
+        self.assertIn("@first_frame", kling["prompt"])
+        kling_ref = payload("kling4ref", VARIANT, "video", ref)["input"]
+        self.assertEqual(kling_ref["video_urls"], [ref])
+        self.assertIn("@video_1", kling_ref["prompt"])

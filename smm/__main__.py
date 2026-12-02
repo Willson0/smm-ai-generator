@@ -26,7 +26,7 @@ LOG = logging.getLogger("smm")
 
 async def preflight(config, codex):
     if any(key not in MODELS for key in config.kie_models):
-        raise ServiceError("Неизвестный ключ KIE_MODELS. Допустимые ключи: kling, grok, seedance, wan.")
+        raise ServiceError(f"Неизвестный ключ KIE_MODELS. Допустимые ключи: {', '.join(MODELS)}.")
     if not compatible(config.kie_models, "text"):
         raise ServiceError("В KIE_MODELS нужна хотя бы одна модель для генерации из текста.")
     for binary in ("ffmpeg", "ffprobe"):

@@ -90,6 +90,7 @@
         <section class="panel">
           <h2>Подпись для публикации</h2>
           <p class="copy">{{ variant.caption or 'Подпись не задана.' }}</p>
+          {% if variant.style %}<p class="evidence">Для реалистичного ролика включите в TikTok отметку «Сгенерировано ИИ».</p>{% endif %}
         </section>
 
         <section class="panel">
@@ -97,18 +98,21 @@
           <dl class="info">
             <div><dt>Модель Kie AI</dt><dd>{{ model.name }}</dd></div>
             <div><dt>Формат экспорта</dt><dd>1080 × 1920 · 30 кадр/с</dd></div>
-            <div><dt>Монтаж</dt><dd>{{ edit }}</dd></div>
-            <div><dt>Звук в файле</dt><dd>{{ 'Есть' if video.audio else 'Без звука' }}</dd></div>
+            <div><dt>Монтаж</dt><dd>{{ cut_style or edit }}</dd></div>
+            <div><dt>Звук в файле</dt><dd>{{ 'Русская озвучка' if video.voiceover else ('Есть' if video.audio else 'Без звука') }}</dd></div>
             <div><dt>Обрезка</dt><dd>{{ video.trim_start }} с в начале · {{ video.trim_end }} с в конце</dd></div>
             <div><dt>Задание Kie AI</dt><dd>{{ data.task_id }}</dd></div>
           </dl>
           <h3>Почему эта модель</h3><p>{{ data.model.reason }}</p>
-          {% if data.edit == 'hook' and variant.overlay %}<h3>Текст на экране</h3><p>{{ variant.overlay }}</p>{% endif %}
+          {% if data.edit == 'hook' and variant.overlay %}<h3>Текст на экране</h3>
+          <p>{{ variant.overlay }}{% if variant.payoff %} → {{ variant.payoff }}{% endif %}</p>{% endif %}
+          {% if video.voiceover %}<h3>Озвучка</h3><p>{{ variant.voiceover }}</p>{% endif %}
+          {% if video.voice_note %}<p class="evidence">{{ video.voice_note }}</p>{% endif %}
         </section>
 
         <details class="panel">
           <summary>Промпт генерации</summary>
-          <p class="copy" lang="en">{{ variant.prompt }}</p>
+          <p class="copy" lang="en">{{ generation_prompt }}</p>
         </details>
 
         <details class="panel">

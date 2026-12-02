@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .media import EDITS
+from .media import CUT_STYLES, EDITS
 from .models import MODELS, duration
 from .providers import ProviderRejected, ServiceError, https_url
 from .storage import WAITING
@@ -41,13 +41,12 @@ def choice(job, value):
 def summary(data):
     model = data["model"]["key"]
     variant = data["variant"]
-    return (
-        f'{data["idea"]["title"]}\n'
-        f'{MODELS[model].name} · {duration(model, variant["seconds"])} с · 9:16 после монтажа\n'
-        f'{EDITS[data["edit"]]}' + (
-            f'\nТекст на экране — {variant["overlay"]}' if data["edit"] == "hook" and variant["overlay"] else ""
-        )
-    )
+    cut = CUT_STYLES.get(variant.get("style"))
+    edit = " · ".join(filter(None, (cut, EDITS[data["edit"]])))
+    lines = [data["idea"]["title"], f'{MODELS[model].name} · {duration(model, variant["seconds"])} с · 9:16', edit]
+    if data["edit"] == "hook" and variant["overlay"]:
+        lines.append(f'Текст на экране — {variant["overlay"]}')
+    return "\n".join(lines)
 
 
 class Bot:
@@ -260,24 +259,34 @@ class Bot:
             return "Выбор сохранён"
         if value.isascii() and value.isdigit() and len(value) == 1:
             index = int(value)
+            if stage == "pick_edit":
+                available = self.edits(data)
+                if index < len(available):
+                    edit, style = available[index]
+                    variant = {**data["variant"], "style": style} if style else data["variant"]
+                    self.store.move(job, "confirm", notify=True, edit=edit, variant=variant)
+                    return "Выбор сохранён"
             options = {
                 "pick_idea": ("ideas", "prompts", "idea"),
                 "pick_prompt": ("variants", "pick_model", "variant"),
                 "pick_model": ("models", "pick_edit", "model"),
-                "pick_edit": ("edits", "confirm", "edit"),
             }
             if stage in options:
                 field, target, key = options[stage]
-                available = self.edits(data) if field == "edits" else data[field]
-                if index < len(available):
-                    self.store.move(job, target, notify=target in WAITING, **{key: available[index]})
+                if index < len(data[field]):
+                    self.store.move(job, target, notify=target in WAITING, **{key: data[field][index]})
                     return "Выбор сохранён"
         return "Выберите один из доступных вариантов."
 
     @staticmethod
     def edits(data):
         recommended = data["recommended_edit"]
-        return [recommended, *(key for key in EDITS if key != recommended)]
+        style = data["variant"].get("style")
+        if not style:
+            return [(edit, None) for edit in (recommended, *(key for key in EDITS if key != recommended))]
+        recommended_option = (recommended, style)
+        options = [*(("hook", cut) for cut in CUT_STYLES), ("clean", style), ("mute", style)]
+        return [recommended_option, *(option for option in options if option != recommended_option)]
 
     async def jobs(self, chat, owner, thread):
         jobs = self.store.recent(chat, owner, thread)
@@ -350,7 +359,8 @@ class Bot:
                 values.insert(0, data["reference_notes"])
         elif stage == "pick_prompt":
             for index, variant in enumerate(data["variants"], 1):
-                values.append(f'{index}. {variant["label"]} · {variant["seconds"]} с\n{variant["prompt"]}')
+                values.append(f'{index}. {variant["label"]} · {variant["seconds"]} с\n'
+                              f'{variant["prompt"][:650]}' + (f'\nОзвучка — {variant["voiceover"]}' if variant.get("voiceover") else ""))
                 rows.append([button(f'{index}. {variant["label"]}', choice(job, str(index - 1)))])
         elif stage == "pick_model":
             for index, entry in enumerate(data["models"]):
@@ -359,10 +369,13 @@ class Bot:
                 values.append(f'{label}\n{entry["reason"]}')
                 rows.append([button(("★ " if not index else "") + label, choice(job, str(index)))])
         elif stage == "pick_edit":
-            for index, key in enumerate(self.edits(data)):
-                rows.append([button(("★ " if not index else "") + EDITS[key], choice(job, str(index)))])
+            for index, (edit, style) in enumerate(self.edits(data)):
+                label = CUT_STYLES[style] if edit == "hook" and style else EDITS[edit]
+                rows.append([button(("★ " if not index else "") + label, choice(job, str(index)))])
         elif stage == "confirm":
             values.append(summary(data) + "\nПри запуске Kie AI спишет кредиты.")
+            if data["variant"].get("voiceover") and data["edit"] != "mute":
+                values.append("Для озвучки будет отдельное задание Kie AI.")
             rows.append([button("Запустить генерацию", choice(job, "run"))])
         elif stage == "poll":
             values.append(f'{MODELS[data["model"]["key"]].name} · задача Kie {data["task_id"]}')
@@ -370,6 +383,8 @@ class Bot:
             url = f'{self.config.public_url}/r/{job["id"]}/'
             note = data.get("reference_notes", "")
             values.extend((summary(data), f'{data["video"]["seconds"]:g} с · {data["video"]["bytes"] / 2**20:.1f} МБ', url))
+            if data["video"].get("voice_note"):
+                values.append(data["video"]["voice_note"])
             if note.startswith("Видео по ссылке"):
                 values.append(note)
             if self.config.public_url.startswith("https://"):

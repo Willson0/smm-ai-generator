@@ -5,7 +5,7 @@ import time
 import traceback
 
 from .media import edit_video, prepare_reference, social_media
-from .models import MODELS, compatible, payload
+from .models import MODELS, compatible, payload, voice_payload
 from .providers import ProviderRejected, ServiceError, download
 from .report import render
 
@@ -163,6 +163,41 @@ class Pipeline:
             return
         self.storage.move(job, "poll", delay=12, notify=None)
 
+    async def start_voice(self, job):
+        if not self.storage.move(job, "finish", voice_status="submitting"):
+            return
+        submitting = self.storage.get(job["id"])
+        try:
+            task_id = await self.kie.submit(voice_payload(submitting["data"]["variant"]["voiceover"]))
+        except ServiceError:
+            self.storage.move(submitting, "finish", voice_status="unavailable",
+                              voice_note="Kie не подтвердил запуск русской озвучки.")
+        else:
+            self.storage.move(submitting, "finish", delay=3, voice_status="polling",
+                              voice_task_id=task_id, voice_deadline=time.time() + 180)
+
+    async def poll_voice(self, job, workspace):
+        data = job["data"]
+        if time.time() >= data["voice_deadline"]:
+            self.storage.move(job, "finish", voice_status="unavailable",
+                              voice_note="Истекло время ожидания русской озвучки.")
+            return
+        try:
+            record = await self.kie.record(data["voice_task_id"])
+            state = record.get("state") if isinstance(record, dict) else None
+            if state == "success":
+                await download(self.session, self.kie.result_url(record), workspace / "voice.mp3", 10 * 1024 * 1024)
+        except ServiceError:
+            self.storage.move(job, "finish", delay=12)
+            return
+        if state == "success":
+            self.storage.move(job, "finish", voice_status="ready")
+        elif state == "fail":
+            self.storage.move(job, "finish", voice_status="unavailable",
+                              voice_note="Kie завершил русскую озвучку с ошибкой.")
+        else:
+            self.storage.move(job, "finish", delay=6)
+
     async def finish(self, job):
         data = job["data"]
         workspace = self.workspace(job)
@@ -177,9 +212,33 @@ class Pipeline:
                     self.storage.move(job, "finish", delay=15, download_attempts=attempts)
                     return
                 raise
+        with_voice = False
+        voice_note = data.get("voice_note", "")
+        if data["variant"].get("voiceover") and data["edit"] != "mute":
+            voice_status = data.get("voice_status")
+            if voice_status is None:
+                await self.start_voice(job)
+                return
+            if voice_status == "polling":
+                await self.poll_voice(job, workspace)
+                return
+            if voice_status == "ready":
+                with_voice = (workspace / "voice.mp3").is_file()
+                if not with_voice:
+                    voice_note = "Файл русской озвучки недоступен."
+            elif voice_status == "submitting":
+                voice_note = "Запуск озвучки прервался до подтверждения Kie."
         public = self.config.data / "results" / job["id"]
         public.mkdir(mode=0o700, parents=True, exist_ok=True)
-        video = await edit_video(workspace, public, data["variant"], data["edit"], self.font)
+        try:
+            video = await edit_video(workspace, public, data["variant"], data["edit"], self.font, with_voice=with_voice)
+        except ServiceError as error:
+            if not with_voice:
+                raise
+            LOG.warning("Монтаж с озвучкой, задача %s — %s", job["id"], error)
+            video = await edit_video(workspace, public, data["variant"], data["edit"], self.font)
+            voice_note = "Не удалось добавить русскую озвучку при монтаже."
+        video["voice_note"] = voice_note
         render(job, public, video)
         self.storage.move(job, "done", notify=True, video=video)
         await asyncio.to_thread(shutil.rmtree, workspace, True)

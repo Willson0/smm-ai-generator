@@ -5,6 +5,8 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
+from .models import DEFAULT_MODELS
+
 
 def integer(name, default, minimum=1):
     value = int(os.getenv(name, default))
@@ -51,7 +53,7 @@ class Config:
             integer("PORT", 8080), Path(os.getenv("DATA_DIR", "data")).resolve(),
             os.getenv("CODEX_BIN", "codex"), os.getenv("CODEX_MODEL", ""),
             integer("KIE_MIN_CREDITS", 1, 0), integer("KIE_TIMEOUT_MINUTES", 90),
-            tuple(dict.fromkeys(value.strip() for value in os.getenv("KIE_MODELS", "kling,grok,seedance,wan").split(","))),
+            tuple(dict.fromkeys(value.strip() for value in os.getenv("KIE_MODELS", ",".join(DEFAULT_MODELS)).split(","))),
             os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/"),
             Path(local_root).resolve() if local_root else None, os.getenv("EDIT_FONT", ""),
         )

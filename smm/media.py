@@ -20,6 +20,17 @@ EDITS = {
     "clean": "Чистый кадр · нормализация звука",
     "mute": "Без звука · чистый кадр",
 }
+CUT_STYLES = {
+    "dynamic": "Динамичный ритм",
+    "natural": "Естественный кадр",
+    "product": "Акцент на продукте",
+}
+# Each profile pairs a restrained grade with crop width and timed reframing intervals.
+CUT_PROFILES = {
+    "dynamic": ("eq=contrast=1.045:saturation=1.045", 984, ((0.23, 0.46), (0.73, 1))),
+    "natural": ("eq=contrast=1.02:saturation=1.025", 1026, ((0.34, 0.65),)),
+    "product": ("eq=contrast=1.03:saturation=1.03,unsharp=5:5:0.22:5:5:0", 972, ((0.58, 1),)),
+}
 FONT_PATHS = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
@@ -27,6 +38,7 @@ FONT_PATHS = (
 )
 SAFE_INPUT = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,image2,jpeg_pipe,png_pipe,webp_pipe,gif",
               "-i"]
+SAFE_AUDIO_INPUT = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mp3,wav,aac,mov,ogg,flac", "-i"]
 
 
 def font_path(configured):
@@ -100,14 +112,14 @@ async def prepare_reference(workspace, source, kind):
     return workspace / "reference.mp4", frames
 
 
-def hook_image(path, text, font_path):
+def hook_image(path, text, font_path, max_width=920):
     label = fill(" ".join(text.split()), 24)
     font = ImageFont.truetype(str(font_path), size=62)
     probe_image = Image.new("RGBA", (1, 1))
     measure = ImageDraw.Draw(probe_image)
     left, top, right, bottom = measure.multiline_textbbox((0, 0), label, font=font, spacing=10, align="center")
-    if right - left > 920:
-        font = ImageFont.truetype(str(font_path), size=int(62 * 920 / (right - left)))
+    if right - left > max_width:
+        font = ImageFont.truetype(str(font_path), size=int(62 * max_width / (right - left)))
         left, top, right, bottom = measure.multiline_textbbox((0, 0), label, font=font, spacing=10, align="center")
     # Centered multiline text can have fractional bounds. Round outward to keep all glyphs.
     left, top = math.floor(left), math.floor(top)
@@ -120,7 +132,34 @@ def hook_image(path, text, font_path):
     image.save(path)
 
 
-async def edit_video(workspace, destination, variant, edit, font):
+def video_graph(filters, profile, seconds):
+    grade, crop, intervals = CUT_PROFILES[profile]
+    height = crop * 16 // 9
+    height -= height % 2
+    spots = "+".join(f"between(t,{start * seconds:.3f},{end * seconds:.3f})" for start, end in intervals)
+    return [
+        f"[0:v]{','.join([*filters, grade])},split[wide][detail]",
+        f"[detail]crop={crop}:{height},scale=1080:1920[close]",
+        f"[wide][close]overlay=enable='{spots}'[cut]",
+    ]
+
+
+async def voice_duration(workspace):
+    output = await run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", *SAFE_AUDIO_INPUT, "voice.mp3"],
+        cwd=workspace, timeout=25, log_stderr=True,
+    )
+    try:
+        seconds = float(output.strip())
+    except ValueError:
+        raise ServiceError("Не удалось определить длину русской озвучки.") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ServiceError("Не удалось определить длину русской озвучки.")
+    return seconds
+
+
+async def edit_video(workspace, destination, variant, edit, font, *, with_voice=False):
     info = await probe(workspace, "generated.mp4")
     try:
         seconds = float(info.get("format", {}).get("duration"))
@@ -134,19 +173,49 @@ async def edit_video(workspace, destination, variant, edit, font):
         "scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2",
         "crop=1080:1920", "setsar=1", "fps=30",
     ]
+    seconds_out = seconds - start - end
     args = ["-ss", str(start), *SAFE_INPUT, "generated.mp4"]
-    if edit == "hook" and variant["overlay"].strip():
-        hook_image(workspace / "hook.png", variant["overlay"], font)
-        graph = (
-            f"[0:v]{','.join(filters)}[portrait];"
-            "[portrait][1:v]overlay=x=(W-w)/2:y=H*0.19:enable='lt(t,2.7)'[video]"
-        )
-        args.extend((*SAFE_INPUT, "hook.png", "-filter_complex", graph, "-map", "[video]"))
-    else:
+    profile = variant.get("style")
+    graph = video_graph(filters, profile, seconds_out) if profile in CUT_PROFILES else []
+    video_out = "[cut]" if graph else "[0:v]"
+    input_index = 1
+    if edit == "hook":
+        for name, copy, begin, until, position in (
+            ("hook", variant["overlay"], 0, min(2.7, seconds_out * 0.4) if profile else 2.7, "0.19"),
+            ("payoff", variant.get("payoff", ""), seconds_out * 0.67, seconds_out, "0.62"),
+        ):
+            if not copy.strip():
+                continue
+            if not graph:
+                graph.append(f"[0:v]{','.join(filters)}[portrait]")
+                video_out = "[portrait]"
+            hook_image(workspace / f"{name}.png", copy, font, max_width=780 if profile else 920)
+            args.extend((*SAFE_INPUT, f"{name}.png"))
+            graph.append(f"{video_out}[{input_index}:v]overlay=x=(W-w)*0.43:y=H*{position}:"
+                         f"enable='between(t,{begin:.3f},{until:.3f})'[{name}]")
+            video_out = f"[{name}]"
+            input_index += 1
+    has_audio = any(stream["codec_type"] == "audio" for stream in info["streams"])
+    if with_voice:
+        speed = max(1, (await voice_duration(workspace)) / max(0.1, seconds_out - 0.22))
+        args.extend((*SAFE_AUDIO_INPUT, "voice.mp3"))
+        graph.append(f"[{input_index}:a]atempo={speed:.5f},adelay=120:all=1,apad[voice]")
+        if has_audio and variant["audio"]:
+            graph.extend(("[0:a:0]volume=0.25,apad[ambience]",
+                          "[voice][ambience]amix=inputs=2:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[sound]"))
+        else:
+            graph.append("[voice]loudnorm=I=-16:TP=-1.5:LRA=11[sound]")
+    if graph:
+        args.extend(("-filter_complex", ";".join(graph)))
+    if video_out == "[0:v]":
         args.extend(("-map", "0:v:0", "-vf", ",".join(filters)))
-    args.extend(("-t", str(seconds - start - end), "-c:v", "libx264", "-preset", "fast",
-                 "-crf", "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart"))
-    if edit != "mute" and any(stream["codec_type"] == "audio" for stream in info["streams"]):
+    else:
+        args.extend(("-map", video_out))
+    args.extend(("-t", str(seconds_out), "-c:v", "libx264", "-preset", "fast",
+                 "-crf", "18" if profile else "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart"))
+    if with_voice:
+        args.extend(("-map", "[sound]", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"))
+    elif edit != "mute" and has_audio and ("voiceover" not in variant or variant["audio"]):
         args.extend(("-map", "0:a:0", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
                      "-c:a", "aac", "-b:a", "160k", "-ar", "48000"))
     await ffmpeg(workspace, *args, "edited.mp4")
@@ -158,4 +227,5 @@ async def edit_video(workspace, destination, variant, edit, font):
     return {"seconds": round(float(edited_info["format"]["duration"]), 2),
             "bytes": (destination / "video.mp4").stat().st_size,
             "audio": any(stream["codec_type"] == "audio" for stream in edited_info["streams"]),
+            "voiceover": with_voice,
             "trim_start": round(start, 2), "trim_end": round(end, 2)}

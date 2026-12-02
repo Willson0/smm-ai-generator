@@ -4,7 +4,7 @@ from pathlib import Path
 from aiohttp import web
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from .media import EDITS
+from .media import CUT_STYLES, EDITS
 from .models import MODELS
 from .providers import https_url
 
@@ -32,8 +32,9 @@ def render(job, destination, video):
     html = TEMPLATE.render(
         idea=data["idea"], variant=data["variant"], video=video, data=data,
         model=MODELS[data["model"]["key"]], edit=EDITS[data["edit"]],
+        cut_style=CUT_STYLES.get(data["variant"].get("style")),
         source=https_url(data.get("source_url")), parameters=json.dumps(parameters, ensure_ascii=False, indent=2),
-        size=f'{video["bytes"] / 2**20:.1f}', mode="Автоматический режим" if job["mode"] == "auto" else "Режим «По шагам»",
+        generation_prompt=request["input"]["prompt"], size=f'{video["bytes"] / 2**20:.1f}', mode="Автоматический режим" if job["mode"] == "auto" else "Режим «По шагам»",
     )
     temporary = destination / "index.tmp"
     temporary.write_text(html, encoding="utf-8")
