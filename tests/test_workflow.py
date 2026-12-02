@@ -27,7 +27,7 @@ IDEA = {
 }
 VARIANT = {
     "label": "Макроплан", "prompt": "Film a glass of iced coffee in warm side light.",
-    "caption": "Утро начинается с прохлады.", "overlay": "Слышите, как тает лёд?",
+    "caption": "Утро начинается с прохлады.", "overlay": "Смотри внимательно, пока лёд не растаял",
     "seconds": 8, "audio": True, "trim_start": 0.1, "trim_end": 0.1,
 }
 MODELS = [{"key": "grok", "reason": "Нативный звук."}, {"key": "kling", "reason": "Движение камеры."}]
@@ -113,7 +113,11 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         ref = (await probe(workspace, prepared.name))["streams"][0]
         self.assertEqual((ref["width"], ref["height"]), (540, 960))
 
+        self.store.move(self.store.get(job_id), "failed", error="Сбой на этапе монтажа")
+        self.assertEqual(self.bot.select(self.store.get(job_id), "failed", "resume"), "Выбор сохранён")
+        await self.step(job_id, "poll")
         await self.step(job_id, "finish")
+        self.kie.submit.assert_awaited_once()
         job = self.store.get(job_id)
         self.assertEqual(job["stage"], "done")
         self.assertTrue(job["data"]["video"]["audio"])

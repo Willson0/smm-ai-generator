@@ -109,6 +109,9 @@ def hook_image(path, text, font_path):
     if right - left > 920:
         font = ImageFont.truetype(str(font_path), size=int(62 * 920 / (right - left)))
         left, top, right, bottom = measure.multiline_textbbox((0, 0), label, font=font, spacing=10, align="center")
+    # Centered multiline text can have fractional bounds. Round outward to keep all glyphs.
+    left, top = math.floor(left), math.floor(top)
+    right, bottom = math.ceil(right), math.ceil(bottom)
     padding = 22
     image = Image.new("RGBA", (right - left + padding * 2, bottom - top + padding * 2))
     draw = ImageDraw.Draw(image)
