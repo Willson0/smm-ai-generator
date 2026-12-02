@@ -1,0 +1,4 @@
+aiohttp>=3.13.3,<4
+Jinja2>=3.1.6,<4
+python-dotenv>=1.2,<2
+Pillow>=12,<13

@@ -1,0 +1,35 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      DATA_DIR: /data
+    ports:
+      - "${SMM_BIND_IP:-127.0.0.1}:${SMM_HOST_PORT:-8080}:8080"
+    volumes:
+      - bot_data:/data
+      - codex_auth:/home/smm/.codex
+    init: true
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: [https]
+    environment:
+      SMM_DOMAIN: "${SMM_DOMAIN:-localhost}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  bot_data:
+  codex_auth:
+  caddy_data:
+  caddy_config:

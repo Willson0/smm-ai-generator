@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{{ idea.title }} · SMM Studio</title>
+  <style>
+    :root { color-scheme: dark; --bg:#151613; --panel:#1d1e19; --border:#34362d; --text:#f4f3e7;
+      --muted:#b9baaa; --accent:#d8f591; --font:"Inter", system-ui, sans-serif; }
+    *, *::before, *::after { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:1rem/1.6 var(--font); }
+    a { color:var(--accent); text-underline-offset:.2em; }
+    a:focus-visible, summary:focus-visible { outline:2px solid var(--accent); outline-offset:4px; }
+    p { margin:0; overflow-wrap:anywhere; }
+    .wrap { max-width:1100px; margin:auto; padding:24px clamp(18px, 5vw, 58px) 56px; }
+    .bar { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:0 0 18px;
+      border-bottom:1px solid var(--border); color:var(--muted); font-size:.86rem; }
+    .brand { display:flex; align-items:center; gap:10px; color:var(--text); font-weight:700; font-size:1rem; }
+    .brand::before { content:""; width:11px; height:14px; border-radius:3px; background:var(--accent);
+      transform:skewX(-11deg); }
+    .intro { padding:clamp(20px,4vw,36px) 0 24px; }
+    h1 { margin:0 0 8px; max-width:850px; font-size:clamp(2rem,4.7vw,3.8rem);
+      line-height:1.04; letter-spacing:-.05em; text-wrap:balance; overflow-wrap:anywhere; }
+    .lead { max-width:65ch; color:var(--muted); }
+    .layout { display:grid; grid-template-columns:minmax(230px, .8fr) minmax(0, 1.5fr); align-items:start;
+      gap:clamp(16px,3vw,30px); }
+    .panel { padding:clamp(15px,2.4vw,24px); background:var(--panel); border:1px solid var(--border);
+      border-radius:16px; }
+    .player { padding:12px; }
+    video { display:block; margin:auto; width:100%; max-height:72svh; aspect-ratio:9/16;
+      border-radius:10px; background:#0b0c09; }
+    .actions { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:9px; margin:12px 0 0; }
+    .download { display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:.45rem .8rem;
+      border-radius:9px; background:var(--accent); color:#1b2310; text-decoration:none; font-weight:700; }
+    .download:hover { background:#e6ffae; }
+    .meta { font-size:.84rem; color:var(--muted); font-variant-numeric:tabular-nums; }
+    .stack { display:grid; gap:12px; }
+    h2 { font-size:1.13rem; margin:0 0 .45rem; line-height:1.3; }
+    h3 { font-size:.91rem; margin:1.1rem 0 .25rem; }
+    .sources { padding-left:1.2rem; margin:.6rem 0 0; }
+    .sources li { margin:.3rem 0; overflow-wrap:anywhere; }
+    .evidence { color:var(--muted); font-size:.9rem; }
+    .info { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.65rem 1rem; margin:0; }
+    dt { color:var(--muted); font-size:.81rem; }
+    dd { margin:0; overflow-wrap:anywhere; }
+    .copy { white-space:pre-wrap; }
+    summary { cursor:pointer; font-weight:650; }
+    summary::marker { color:var(--accent); }
+    details[open] summary { margin-bottom:.55rem; }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; color:var(--muted); font-size:.83rem; }
+    @media (max-width:680px) { .layout { grid-template-columns:minmax(0,1fr); } video { width:min(100%, 32.625svh); max-height:58svh; } }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="bar"><span class="brand">SMM Studio</span><span>{{ mode }}</span></header>
+    <div class="intro">
+      <h1>{{ idea.title }}</h1>
+      <p class="lead">{{ idea.concept }}</p>
+    </div>
+
+    <div class="layout">
+      <section class="panel player" aria-label="Готовое видео">
+        <video controls playsinline preload="metadata" poster="poster.jpg" title="{{ idea.title }}">
+          <source src="video.mp4" type="video/mp4">
+          <a href="video.mp4?download=1">Скачать видео</a>
+        </video>
+        <div class="actions">
+          <a class="download" href="video.mp4?download=1" download>Скачать MP4</a>
+          <span class="meta">9:16 · {{ video.seconds }} с · {{ size }} МБ</span>
+        </div>
+      </section>
+
+      <div class="stack">
+        <section class="panel">
+          <h2>Тренд и источники</h2>
+          <p>{{ idea.trend or 'Свежий тренд не подтверждён.' }}</p>
+          {% if idea.sources %}
+          <ul class="sources">
+            {% for item in idea.sources %}
+            <li><a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.title or item.url }}</a>
+              {% if item.evidence %}<div class="evidence">{{ item.evidence }}</div>{% endif %}</li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+          {% if idea.hook %}<h3>Хук</h3><p>{{ idea.hook }}</p>{% endif %}
+        </section>
+
+        <section class="panel">
+          <h2>Подпись для публикации</h2>
+          <p class="copy">{{ variant.caption or 'Подпись не задана.' }}</p>
+        </section>
+
+        <section class="panel">
+          <h2>Генерация и монтаж</h2>
+          <dl class="info">
+            <div><dt>Модель Kie AI</dt><dd>{{ model.name }}</dd></div>
+            <div><dt>Формат экспорта</dt><dd>1080 × 1920 · 30 кадр/с</dd></div>
+            <div><dt>Монтаж</dt><dd>{{ edit }}</dd></div>
+            <div><dt>Звук в файле</dt><dd>{{ 'Есть' if video.audio else 'Без звука' }}</dd></div>
+            <div><dt>Обрезка</dt><dd>{{ video.trim_start }} с в начале · {{ video.trim_end }} с в конце</dd></div>
+            <div><dt>Задание Kie AI</dt><dd>{{ data.task_id }}</dd></div>
+          </dl>
+          <h3>Почему эта модель</h3><p>{{ data.model.reason }}</p>
+          {% if data.edit == 'hook' and variant.overlay %}<h3>Текст на экране</h3><p>{{ variant.overlay }}</p>{% endif %}
+        </section>
+
+        <details class="panel">
+          <summary>Промпт генерации</summary>
+          <p class="copy" lang="en">{{ variant.prompt }}</p>
+        </details>
+
+        <details class="panel">
+          <summary>Бриф и параметры запроса</summary>
+          <p class="copy">{{ data.text or 'Поиск тренда с нуля' }}</p>
+          {% if source %}<p><a href="{{ source }}" target="_blank" rel="noopener noreferrer">Исходная ссылка</a></p>{% endif %}
+          {% if data.filename %}<p>Файл — {{ data.filename }}</p>{% endif %}
+          {% if data.reference_notes %}<p class="evidence">{{ data.reference_notes }}</p>{% endif %}
+          <h3>{{ model.provider_id }}</h3>
+          <pre>{{ parameters }}</pre>
+        </details>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
