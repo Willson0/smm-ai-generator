@@ -5,6 +5,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .kie_repair import known_repair
 from .media import CUT_STYLES, EDITS, silent
 from .models import MODELS, duration
 from .providers import ProviderRejected, ServiceError, https_url
@@ -21,7 +22,7 @@ STAGES = {
     "pick_prompt": "Выбор промпта", "pick_model": "Выбор модели", "pick_edit": "Выбор монтажа",
     "confirm": "Подтверждение запуска", "generate": "Подготовка к генерации",
     "submitting": "Запуск в Kie AI", "poll": "Генерация в Kie AI", "finish": "Монтаж и публикация",
-    "revise": "План правок", "collect": "Сохранение сцены", "assemble": "Сборка сцен",
+    "repair": "Исправление запроса Kie AI", "revise": "План правок", "collect": "Сохранение сцены", "assemble": "Сборка сцен",
     "done": "Готово", "failed": "Ошибка", "cancelled": "Отменено",
 }
 COMMANDS = {
@@ -39,6 +40,18 @@ def button(label, data):
 
 def choice(job, value):
     return f'job:{job["id"]}:{job["stage"]}:{value}'
+
+
+def resume_stage(data):
+    if not data.get("can_resume", True):
+        return None
+    if data.get("retry_stage"):
+        return data["retry_stage"]
+    if data.get("task_id"):
+        return "poll"
+    if known_repair(data.get("request") or {}, data.get("error") or ""):
+        return "generate"
+    return None
 
 
 def summary(data):
@@ -296,14 +309,14 @@ class Bot:
         if value == "open":
             return "Текущий статус"
         if value == "cancel":
-            if stage in WAITING or stage in {"research", "prompts", "revise", "generate"}:
+            if stage in WAITING or stage in {"research", "prompts", "revise", "generate", "repair"}:
                 self.store.move(job, "cancelled", notify=True)
                 return "Выбор сохранён"
             return "Отмена доступна до отправки задания в Kie."
         if stage != expected:
             return "Этот этап уже пройден. Откройте /jobs."
-        if stage == "failed" and value == "resume" and data.get("can_resume", True):
-            target = data.get("retry_stage") or ("poll" if data.get("task_id") else None)
+        if stage == "failed" and value == "resume":
+            target = resume_stage(data)
             if target:
                 self.store.move(job, target, deadline=time.time() + self.config.kie_timeout_minutes * 60,
                                 download_attempts=0, retry_stage=None, notify=True)
@@ -443,6 +456,8 @@ class Bot:
             if data["variant"].get("voiceover") and not silent(data["variant"], data["edit"]):
                 values.append("Если понадобится новая озвучка, бот создаст отдельное задание Kie AI.")
             rows.append([button("Запустить генерацию", choice(job, "run"))])
+        elif stage == "repair":
+            values.append(f'Сцена {data.get("scene_index", 1)}. Исправляю причину отказа и повторяю отправку.')
         elif stage == "poll":
             model = data.get("active_model", data["model"]["key"])
             shots = data["variant"].get("shots")
@@ -462,8 +477,8 @@ class Bot:
             rows.append([button("Исправить ролик", choice(job, "edit"))])
         elif stage == "failed":
             values.append(data.get("error", "Проверьте /jobs."))
-            if (data.get("task_id") or data.get("retry_stage")) and data.get("can_resume", True):
+            if resume_stage(data):
                 rows.append([button("Продолжить обработку", choice(job, "resume"))])
-        if stage in WAITING or stage in {"research", "prompts", "revise", "generate"}:
+        if stage in WAITING or stage in {"research", "prompts", "revise", "generate", "repair"}:
             rows.append([button("Отменить", choice(job, "cancel"))])
         await self.telegram.send(job["chat"], "\n\n".join([title, *values]), rows, data.get("thread"))

@@ -26,6 +26,7 @@ def obj(**fields):
 SOURCE = obj(title=TEXT, url=TEXT, evidence=TEXT)
 IDEA = obj(title=TEXT, concept=TEXT, hook=TEXT, trend=TEXT, sources=array(SOURCE))
 RESEARCH = obj(ideas=array(IDEA))
+KIE_FIX = obj(changes=array(obj(field=TEXT, value=TEXT)))
 INTEGER = {"type": "integer"}
 NUMBER = {"type": "number"}
 BOOLEAN = {"type": "boolean"}
@@ -279,3 +280,17 @@ class Codex:
                     "muted": result["muted"] is True, "cards": cards, "shots": shots}
         except (KeyError, TypeError, ValueError, OverflowError):
             raise ServiceError("Codex вернул неполный план правок. Уточните, что изменить в ролике.") from None
+
+    async def repair_kie(self, error, request, options):
+        result = await self.ask(
+            "Kie AI отклонил или сообщил об ошибке генерации сцены. Устрани причину по сообщению провайдера. "
+            "Верни только изменённые разрешённые параметры с полями field и value. "
+            "Если дело в промпте, сохрани действие, композицию, язык, ограничения и все @-ссылки на референсы. "
+            "Не меняй референсы и не повторяй прежние значения. "
+            "Если исправить запрос с доступными параметрами невозможно, верни пустой changes.",
+            {"error": error, "request": request, "allowed_changes": options}, KIE_FIX,
+        )
+        try:
+            return {text(change["field"], 50): text(change["value"], 2400) for change in result["changes"][:6]}
+        except (KeyError, TypeError, ValueError):
+            raise ServiceError("Codex вернул неподдерживаемый план исправления Kie.") from None

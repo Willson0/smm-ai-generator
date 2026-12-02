@@ -68,6 +68,8 @@ def payload(key, variant, kind, reference=None):
                       generate_audio=variant["audio"], nsfw_checker=True)
         if kind == "image":
             inputs["first_frame_url"] = reference
+            if key == "seedance25":
+                inputs["aspect_ratio"] = "adaptive"
         if kind == "video":
             inputs["reference_video_urls"] = [reference]
             if key == "seedance25":

@@ -14,7 +14,7 @@ from smm.bot import Bot, choice
 from smm.media import edit_video, ffmpeg, font_path, prepare_reference, probe
 from smm.models import DEFAULT_MODELS, compatible, payload
 from smm.pipeline import Pipeline
-from smm.providers import Kie, ServiceError
+from smm.providers import Kie, ProviderRejected, ServiceError
 from smm.report import application
 from smm.storage import Storage
 from smm.story import shot_path
@@ -289,6 +289,53 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["input"]["aspect_ratio"], "adaptive")
         self.assertEqual(request["input"]["duration"], -1)
         self.assertTrue(source.is_file())
+
+    async def test_kie_validation_error_gets_corrected_and_retried(self):
+        job = self.store.create(11, 22, "auto", {"text": "Кофе"})
+        job_id = job["id"]
+        self.kie.submit.side_effect = [
+            ProviderRejected("Kie AI отклонил запрос (422). Invalid prompt https://example.org/signed", 422),
+            "repaired-task",
+        ]
+        fixed_prompt = "Show a clear close-up of espresso pouring over ice."
+        self.codex.repair_kie = AsyncMock(return_value={"prompt": fixed_prompt, "duration": "9"})
+        for stage in ("research", "prompts", "generate", "repair"):
+            await self.step(job_id, stage)
+        job = self.store.get(job_id)
+        self.assertEqual(job["stage"], "poll")
+        self.assertEqual(job["data"]["task_id"], "repaired-task")
+        self.codex.repair_kie.assert_awaited_once()
+        self.assertNotIn("https://example.org/signed", self.codex.repair_kie.await_args.args[0])
+        sent = self.kie.submit.await_args.args[0]
+        self.assertEqual(sent["input"]["prompt"], fixed_prompt)
+        self.assertEqual(sent["input"]["duration"], 9)
+
+    async def test_seedance_adaptive_repair_and_legacy_resume(self):
+        reference = "https://example.org/previous.jpg"
+        request = payload("seedance25", VARIANT, "image", reference)
+        self.assertEqual(request["input"]["aspect_ratio"], "adaptive")
+        request["input"]["aspect_ratio"] = "9:16"
+        error = ("Kie AI отклонил запрос (422). Seedance 2.5 first-frame and first-last-frame "
+                 "tasks only support adaptive aspect ratio")
+        job = self.store.create(11, 22, "auto", {"text": "Кофе"})
+        self.store.move(job, "failed", error=error, request=request, active_model="seedance25",
+                        model={"key": "seedance25"}, scene_index=2, scenes=[{"task_id": "first"}])
+        job = self.store.get(job["id"])
+        await self.bot.show(job)
+        self.assertEqual(self.telegram.send.await_args.args[2][0][0]["text"], "Продолжить обработку")
+        self.assertEqual(self.bot.select(job, "failed", "resume"), "Выбор сохранён")
+        job = self.store.get(job["id"])
+        self.assertEqual(job["stage"], "generate")
+        self.assertEqual(job["data"]["scene_index"], 2)
+
+        self.store.move(job, "repair", repair_error=error)
+        self.codex.repair_kie = AsyncMock()
+        await self.step(job["id"], "repair")
+        self.codex.repair_kie.assert_not_awaited()
+        sent = self.kie.submit.await_args.args[0]
+        self.assertEqual(sent["input"]["first_frame_url"], reference)
+        self.assertEqual(sent["input"]["aspect_ratio"], "adaptive")
+        self.assertEqual(self.store.get(job["id"])["data"]["scenes"], [{"task_id": "first"}])
 
     async def test_missing_video_duration_has_actionable_error(self):
         for duration in (None, "N/A", "NaN"):

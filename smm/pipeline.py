@@ -4,6 +4,9 @@ import shutil
 import time
 import traceback
 
+from .kie_repair import (
+    MAX_REPAIRS, corrected_request, describe_failed_request, known_repair, may_repair_error, redact_provider_error, repair_options,
+)
 from .media import assemble_story, edit_video, extract_story_frame, prepare_reference, probe, silent, social_media
 from .models import MODELS, compatible, duration, payload, voice_payload
 from .providers import ProviderRejected, ServiceError, download
@@ -247,6 +250,38 @@ class Pipeline:
             if data["reference_name"]:
                 reference_url = await self.kie.upload(self.workspace(job) / data["reference_name"], job["id"])
             request = payload(model, data["variant"], data["kind"], reference_url)
+        await self.submit_video(job, model, request)
+
+    async def repair(self, job):
+        data = job["data"]
+        model = data.get("active_model", data["model"]["key"])
+        request = data["request"]
+        error = data["repair_error"]
+        corrected = data.get("repair_pending")
+        if not corrected:
+            changes = known_repair(request, error)
+            try:
+                if changes is None:
+                    changes = await self.codex.repair_kie(
+                        redact_provider_error(error), describe_failed_request(request), repair_options(request, model),
+                    )
+                corrected = corrected_request(request, model, changes)
+            except ServiceError as failure:
+                raise ServiceError(f"{failure} Причина отказа Kie: {redact_provider_error(error)}") from None
+        LOG.info("Повтор сцены Kie после исправления параметров, задача %s, сцена %s",
+                 job["id"], data.get("scene_index", 1))
+        await self.submit_video(job, model, corrected)
+
+    def queue_repair(self, job, error):
+        data = job["data"]
+        count = data.get("repair_attempts", 0)
+        if not data.get("request") or count >= MAX_REPAIRS or not may_repair_error(error):
+            return False
+        return self.storage.move(job, "repair", repair_error=error, repair_attempts=count + 1,
+                                 repair_pending=None, task_id=None, submit_retries=0, notify=True)
+
+    async def submit_video(self, job, model, request):
+        data = job["data"]
         if not self.storage.move(job, "submitting", request=request, active_model=model, retry_stage=None):
             return
         submitting = self.storage.get(job["id"])
@@ -255,8 +290,10 @@ class Pipeline:
         except ProviderRejected as error:
             retries = data.get("submit_retries", 0)
             if error.code == 429 and retries < 3:
-                self.storage.move(submitting, "generate", delay=30 * (retries + 1), submit_retries=retries + 1,
-                                  request=None)
+                self.storage.move(submitting, job["stage"], delay=30 * (retries + 1), submit_retries=retries + 1,
+                                  repair_pending=request if job["stage"] == "repair" else None)
+            elif error.code in {400, 422} and self.queue_repair(submitting, str(error)):
+                return
             elif error.code in {400, 401, 402, 403, 404, 422, 429}:
                 self.storage.move(submitting, "failed", notify=True, error=str(error))
             else:
@@ -265,7 +302,7 @@ class Pipeline:
             self.uncertain_submission(submitting)
         else:
             self.storage.move(submitting, "poll", delay=8, task_id=task_id, notify=True,
-                              deadline=time.time() + self.config.kie_timeout_minutes * 60)
+                              repair_pending=None, submit_retries=0, deadline=time.time() + self.config.kie_timeout_minutes * 60)
 
     def uncertain_submission(self, job):
         self.storage.move(
@@ -284,8 +321,15 @@ class Pipeline:
             return
         state = record.get("state") if isinstance(record, dict) else None
         if state == "fail":
+            reason = str(record.get("failMsg") or "")[:350]
+            recoverable = any(word in reason.lower() for word in (
+                "invalid", "parameter", "prompt", "aspect ratio", "duration", "resolution", "internal",
+                "server error", "temporary", "overload",
+            ))
+            if recoverable and self.queue_repair(job, reason):
+                return
             self.storage.move(job, "failed", notify=True, can_resume=False,
-                              error=f"Kie завершил генерацию с ошибкой. {str(record.get('failMsg') or '')[:350]}")
+                              error=f"Kie завершил генерацию с ошибкой. {reason}")
             return
         if state == "success":
             stage = "collect" if data["variant"].get("shots") else "finish"
@@ -325,7 +369,8 @@ class Pipeline:
             pass
         stage = "assemble" if number == len(shots) else "generate"
         self.storage.move(job, stage, scenes=[*data.get("scenes", []), entry], scene_index=number + 1,
-                          task_id=None, result_url=None, download_attempts=0, submit_retries=0, retry_stage=None)
+                          task_id=None, result_url=None, download_attempts=0, submit_retries=0, retry_stage=None,
+                          repair_attempts=0, repair_error=None, repair_pending=None)
 
     async def assemble(self, job):
         data = job["data"]
