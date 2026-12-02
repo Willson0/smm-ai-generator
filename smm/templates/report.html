@@ -101,17 +101,41 @@
             <div><dt>Монтаж</dt><dd>{{ cut_style or edit }}</dd></div>
             <div><dt>Звук в файле</dt><dd>{{ 'Русская озвучка' if video.voiceover else ('Есть' if video.audio else 'Без звука') }}</dd></div>
             <div><dt>Обрезка</dt><dd>{{ video.trim_start }} с в начале · {{ video.trim_end }} с в конце</dd></div>
-            <div><dt>Задание Kie AI</dt><dd>{{ data.task_id }}</dd></div>
+            {% if data.task_id %}<div><dt>Задание Kie AI</dt><dd>{{ data.task_id }}</dd></div>{% endif %}
           </dl>
           <h3>Почему эта модель</h3><p>{{ data.model.reason }}</p>
-          {% if data.edit == 'hook' and variant.overlay %}<h3>Текст на экране</h3>
-          <p>{{ variant.overlay }}{% if variant.payoff %} → {{ variant.payoff }}{% endif %}</p>{% endif %}
+          {% if data.edit == 'hook' and (variant.overlay or variant.payoff or variant.cards) %}
+          <h3>Текст на экране</h3>
+          {% if variant.overlay or variant.payoff %}<p>{{ variant.overlay }}{% if variant.overlay and variant.payoff %} → {% endif %}{{ variant.payoff }}</p>{% endif %}
+          {% for card in variant.cards or [] %}<p>{{ card.start }}–{{ card.end }} с · {{ card.text }}</p>{% endfor %}
+          {% endif %}
           {% if video.voiceover %}<h3>Озвучка</h3><p>{{ variant.voiceover }}</p>{% endif %}
           {% if video.voice_note %}<p class="evidence">{{ video.voice_note }}</p>{% endif %}
         </section>
 
+        {% if scenes %}
+        <section class="panel">
+          <h2>Сцены и исходные клипы</h2>
+          {% if data.revision_note %}<p>{{ data.revision_note }}</p>{% endif %}
+          {% if data.parent_id %}<p><a href="../{{ data.parent_id }}/">Предыдущая версия</a></p>{% endif %}
+          <ol class="sources">
+            {% for shot in scenes %}
+            <li>
+              <details>
+                <summary>{{ shot.title }} · {{ shot.model_name }}</summary>
+                <p class="meta">{{ shot.transition }}{% if shot.reused %} · Из предыдущей версии{% endif %}</p>
+                <p><a href="{{ shot.filename }}" download>Скачать исходный MP4</a></p>
+                {% if shot.task_id %}<p class="meta">ID Kie · {{ shot.task_id }}</p>{% endif %}
+                <p lang="en" class="copy">{{ shot.provider_prompt or shot.prompt }}</p>
+              </details>
+            </li>
+            {% endfor %}
+          </ol>
+        </section>
+        {% endif %}
+
         <details class="panel">
-          <summary>Промпт генерации</summary>
+          <summary>{{ 'Последний запрос Kie AI' if scenes else 'Промпт генерации' }}</summary>
           <p class="copy" lang="en">{{ generation_prompt }}</p>
         </details>
 

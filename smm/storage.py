@@ -6,7 +6,7 @@ from contextlib import contextmanager
 
 
 WAITING = {"pick_idea", "pick_prompt", "pick_model", "pick_edit", "confirm"}
-STEPS = ("research", "prompts", "generate", "poll", "finish")
+STEPS = ("research", "prompts", "revise", "generate", "poll", "collect", "assemble", "finish")
 
 
 class Storage:
@@ -49,6 +49,14 @@ class Storage:
     def get(self, job_id):
         return self.decode(self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
 
+    def completed(self, prefix, chat, owner, thread):
+        rows = self.db.execute(
+            "SELECT * FROM jobs WHERE chat=? AND owner=? AND stage='done' "
+            "AND json_extract(data, '$.thread') IS ? AND id LIKE ? LIMIT 2",
+            (chat, owner, thread, f"{prefix}%"),
+        ).fetchall()
+        return self.decode(rows[0]) if len(rows) == 1 else None
+
     def recent(self, chat, owner, thread=None):
         rows = self.db.execute(
             "SELECT * FROM jobs WHERE chat=? AND owner=? AND json_extract(data, '$.thread') IS ? "
@@ -59,9 +67,10 @@ class Storage:
     def insert(self, chat, owner, mode, brief, update_id=None):
         now = time.time()
         job_id = uuid.uuid4().hex
+        stage = "revise" if brief.get("parent_id") else "research"
         self.db.execute(
             "INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)",
-            (job_id, chat, owner, mode, "research", json.dumps(brief, ensure_ascii=False), now, now, 0),
+            (job_id, chat, owner, mode, stage, json.dumps(brief, ensure_ascii=False), now, now, 0),
         )
         if update_id is not None:
             self.set("offset", update_id + 1)

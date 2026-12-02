@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
 from .models import DEFAULT_MODELS
+from .story import DEFAULT_SCENES, MAX_SCENES
 
 
 def integer(name, default, minimum=1):
@@ -32,6 +33,7 @@ class Config:
     telegram_base: str
     telegram_local_root: Path | None
     edit_font: str
+    max_scenes: int = DEFAULT_SCENES
 
     @classmethod
     def load(cls):
@@ -48,6 +50,9 @@ class Config:
         if any(user_id <= 0 for user_id in managers):
             raise ValueError("MANAGER_IDS должен содержать числовые ID пользователей Telegram")
         local_root = os.getenv("TELEGRAM_LOCAL_FILES_ROOT")
+        max_scenes = integer("KIE_MAX_SCENES", DEFAULT_SCENES)
+        if max_scenes > MAX_SCENES:
+            raise ValueError(f"KIE_MAX_SCENES должен быть не больше {MAX_SCENES}")
         return cls(
             telegram_token, kie_key, managers, public_url, os.getenv("HOST", "127.0.0.1"),
             integer("PORT", 8080), Path(os.getenv("DATA_DIR", "data")).resolve(),
@@ -55,5 +60,5 @@ class Config:
             integer("KIE_MIN_CREDITS", 1, 0), integer("KIE_TIMEOUT_MINUTES", 90),
             tuple(dict.fromkeys(value.strip() for value in os.getenv("KIE_MODELS", ",".join(DEFAULT_MODELS)).split(","))),
             os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/"),
-            Path(local_root).resolve() if local_root else None, os.getenv("EDIT_FONT", ""),
+            Path(local_root).resolve() if local_root else None, os.getenv("EDIT_FONT", ""), max_scenes,
         )

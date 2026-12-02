@@ -7,6 +7,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from .media import CUT_STYLES, EDITS
 from .models import MODELS
 from .providers import https_url
+from .story import TRANSITIONS
 
 
 TEMPLATE = Environment(
@@ -26,15 +27,19 @@ HEADERS = {
 
 def render(job, destination, video):
     data = job["data"]
-    request = data["request"]
+    inputs = (data.get("request") or {}).get("input", {})
     parameters = {key: ("Загруженный референс" if key.endswith(("_url", "_urls")) else value)
-                  for key, value in request["input"].items() if key != "prompt"}
+                  for key, value in inputs.items() if key != "prompt"}
+    scenes = [{**shot, "transition": TRANSITIONS[shot["join"]],
+               "model_name": MODELS[shot["model"]].name, "filename": f"scene-{number:02d}.mp4"}
+              for number, shot in enumerate(data.get("scenes", []), 1)]
     html = TEMPLATE.render(
         idea=data["idea"], variant=data["variant"], video=video, data=data,
         model=MODELS[data["model"]["key"]], edit=EDITS[data["edit"]],
         cut_style=CUT_STYLES.get(data["variant"].get("style")),
         source=https_url(data.get("source_url")), parameters=json.dumps(parameters, ensure_ascii=False, indent=2),
-        generation_prompt=request["input"]["prompt"], size=f'{video["bytes"] / 2**20:.1f}', mode="Автоматический режим" if job["mode"] == "auto" else "Режим «По шагам»",
+        scenes=scenes, generation_prompt=inputs.get("prompt", data["variant"]["prompt"]),
+        size=f'{video["bytes"] / 2**20:.1f}', mode="Автоматический режим" if job["mode"] == "auto" else "Режим «По шагам»",
     )
     temporary = destination / "index.tmp"
     temporary.write_text(html, encoding="utf-8")
@@ -53,15 +58,18 @@ def application(storage, workdir):
         job = storage.get(job_id)
         if not job or job["stage"] != "done":
             raise web.HTTPNotFound()
-        path = workdir / "results" / job_id / filename
+        original = filename.startswith("scene-")
+        path = workdir / ("sources" if original else "results") / job_id / filename
         if not path.is_file():
             raise web.HTTPNotFound()
         headers = HEADERS.copy()
-        if filename == "video.mp4" and request.query.get("download") == "1":
+        if original:
+            headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        elif filename == "video.mp4" and request.query.get("download") == "1":
             headers["Content-Disposition"] = f'attachment; filename="smm-{job_id[:8]}.mp4"'
         return web.FileResponse(path, headers=headers)
 
     app.router.add_get("/healthz", health)
     app.router.add_get(r"/r/{job:[0-9a-f]{32}}/", result)
-    app.router.add_get(r"/r/{job:[0-9a-f]{32}}/{file:video\.mp4|poster\.jpg}", result)
+    app.router.add_get(r"/r/{job:[0-9a-f]{32}}/{file:video\.mp4|poster\.jpg|scene-0[1-8]\.mp4}", result)
     return app

@@ -17,6 +17,7 @@ from smm.pipeline import Pipeline
 from smm.providers import Kie, ServiceError
 from smm.report import application
 from smm.storage import Storage
+from smm.story import shot_path
 
 
 IDEA = {
@@ -185,6 +186,109 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         report = (self.root / "results" / job_id / "index.html").read_text()
         self.assertIn("Русская озвучка", report)
         self.assertIn(variant["payoff"], report)
+
+    async def test_story_continuity_and_prompt_revision_preserve_originals(self):
+        if not which("ffmpeg") or not which("ffprobe"):
+            self.skipTest("Установите FFmpeg для проверки сборки истории.")
+        self.pipeline.font = font_path("")
+        self.config.kie_models = DEFAULT_MODELS
+        shots = [
+            {"title": "Начало", "prompt": "The camera opens on a glass of coffee.", "join": "cut",
+             "model": "kling4", "seconds": 4},
+            {"title": "Продолжение", "prompt": "Continue from the same glass as the ice moves.", "join": "match",
+             "model": "seedance25", "seconds": 4},
+        ]
+        variant = {**VARIANT, "style": "natural", "payoff": "Готово", "voiceover": "", "shots": shots}
+        self.codex.prompts.return_value = ([variant, variant], [{"key": "kling4", "reason": "Кадр"}], "hook")
+        self.kie.submit.side_effect = ["first", "second"]
+        self.kie.record.side_effect = [
+            {"state": "success", "resultJson": '{"resultUrls":["https://example.org/1.mp4"]}'},
+            {"state": "success", "resultJson": '{"resultUrls":["https://example.org/2.mp4"]}'},
+        ]
+        self.kie.upload = AsyncMock(return_value="https://example.org/last.jpg")
+        for number, size in enumerate(("320x480", "640x360"), 1):
+            audio_input = ("-f", "lavfi", "-i", "sine=frequency=440:duration=1.5", "-shortest") if number == 1 else ()
+            await ffmpeg(self.root, "-f", "lavfi", "-i", f"testsrc2=s={size}:r=24:d=1.5",
+                         *audio_input, "-c:v", "libx264", f"{number}.mp4")
+
+        async def sample_download(_session, url, target, _maximum):
+            shutil.copyfile(self.root / url.rsplit("/", 1)[-1], target)
+
+        await self.bot.update({"update_id": 1, "message": {
+            "from": {"id": 22}, "chat": {"id": 11}, "text": "/story 2 Холодный кофе",
+        }})
+        [job] = self.store.recent(11, 22)
+        job_id = job["id"]
+        self.assertEqual(job["data"]["requested_scenes"], 2)
+        with patch("smm.pipeline.download", side_effect=sample_download):
+            for stage in ("research", "prompts", "generate", "poll", "collect", "generate"):
+                await self.step(job_id, stage)
+            self.store.recover()
+            for stage in ("poll", "collect", "assemble", "finish"):
+                await self.step(job_id, stage)
+        job = self.store.get(job_id)
+        self.assertEqual(job["stage"], "done")
+        self.assertGreater(job["data"]["video"]["seconds"], 2.7)
+        self.assertEqual([shot["task_id"] for shot in job["data"]["scenes"]], ["first", "second"])
+        self.assertTrue(self.kie.upload.await_args.args[0].is_file())
+        second_request = self.kie.submit.await_args_list[1].args[0]
+        self.assertEqual(second_request["input"]["first_frame_url"], "https://example.org/last.jpg")
+        first_source = shot_path(self.config.data, job_id, 1)
+        second_source = shot_path(self.config.data, job_id, 2)
+        self.assertTrue(first_source.is_file())
+        self.assertTrue(second_source.is_file())
+
+        self.codex.revision = AsyncMock(return_value={
+            "shots": [{**shots[1], "source": 2, "action": "keep", "trim_in": 0.1, "trim_out": 0.2}],
+            "overlay": "", "payoff": "", "caption": "Холодный кофе", "voiceover": "",
+            "style": "natural", "edit": "hook", "audio": True, "muted": True,
+            "cards": [{"text": "Только кофе", "start": 0.1, "end": 0.9, "position": "center"}],
+            "note": "Сократила, убрала старые плашки и добавила новую.",
+        })
+        await self.bot.update({"update_id": 2, "message": {
+            "from": {"id": 22}, "chat": {"id": 11}, "text": f"/edit {job_id[:8]} Оставь вторую сцену, добавь надпись Только кофе, выключи звук",
+        }})
+        revision = next(item for item in self.store.recent(11, 22) if item["id"] != job_id)
+        revision_id = revision["id"]
+        for stage in ("revise", "generate", "assemble", "finish"):
+            await self.step(revision_id, stage)
+        revised = self.store.get(revision_id)
+        self.assertEqual(revised["stage"], "done")
+        self.assertLess(revised["data"]["video"]["seconds"], 1.4)
+        self.assertEqual(self.kie.submit.await_count, 2)
+        self.assertEqual(shot_path(self.config.data, revision_id, 1).read_bytes(), second_source.read_bytes())
+        self.assertTrue(first_source.is_file())
+        async with TestClient(TestServer(application(self.store, self.root))) as client:
+            response = await client.get(f"/r/{revision_id}/")
+            html = await response.text()
+            self.assertIn("Предыдущая версия", html)
+            self.assertIn("Только кофе", html)
+            self.assertNotIn(VARIANT["overlay"], html)
+            response = await client.get(f"/r/{revision_id}/scene-01.mp4")
+            self.assertEqual(await response.read(), second_source.read_bytes())
+
+    async def test_visual_revision_uses_saved_video_as_edit_reference(self):
+        if not which("ffmpeg") or not which("ffprobe"):
+            self.skipTest("Установите FFmpeg для проверки референса.")
+        self.config.kie_models = DEFAULT_MODELS
+        parent = self.store.create(11, 22, "auto", {"text": "Ролик"})
+        source = shot_path(self.config.data, parent["id"], 1)
+        source.parent.mkdir(parents=True)
+        await ffmpeg(source.parent, "-f", "lavfi", "-i", "color=c=red:s=360x640:d=4.2",
+                     "-c:v", "libx264", source.name)
+        job = self.store.create(11, 22, "auto", {
+            "parent_id": parent["id"], "variant": VARIANT, "model": {"key": "kling4"},
+        })
+        shot = {"title": "Убрать текст", "prompt": "Remove the lettering and keep subject and camera motion.",
+                "join": "cut", "model": "seedance25", "seconds": 5, "source": 1, "action": "edit"}
+        self.kie.upload = AsyncMock(return_value="https://example.org/ref.mp4")
+        model, request = await self.pipeline.scene_request(job, shot, 1)
+        self.assertEqual(model, "seedance25")
+        self.assertEqual(request["input"]["omni_reference_task_type"], "edit")
+        self.assertEqual(request["input"]["reference_video_urls"], ["https://example.org/ref.mp4"])
+        self.assertEqual(request["input"]["aspect_ratio"], "adaptive")
+        self.assertEqual(request["input"]["duration"], -1)
+        self.assertTrue(source.is_file())
 
     async def test_missing_video_duration_has_actionable_error(self):
         for duration in (None, "N/A", "NaN"):

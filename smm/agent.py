@@ -9,6 +9,7 @@ from .media import CUT_STYLES
 from .models import MODELS
 from .process import run
 from .providers import ServiceError, https_url
+from .story import DEFAULT_SCENES, TRANSITIONS
 
 
 TEXT = {"type": "string"}
@@ -25,9 +26,17 @@ def obj(**fields):
 SOURCE = obj(title=TEXT, url=TEXT, evidence=TEXT)
 IDEA = obj(title=TEXT, concept=TEXT, hook=TEXT, trend=TEXT, sources=array(SOURCE))
 RESEARCH = obj(ideas=array(IDEA))
+INTEGER = {"type": "integer"}
+NUMBER = {"type": "number"}
+BOOLEAN = {"type": "boolean"}
+SHOT = obj(title=TEXT, prompt=TEXT, seconds=INTEGER, join=TEXT, model=TEXT)
+REVISION_SHOT = obj(**SHOT["properties"], source=INTEGER, action=TEXT, trim_in=NUMBER, trim_out=NUMBER)
+CARD = obj(text=TEXT, start=NUMBER, end=NUMBER, position=TEXT)
+REVISION = obj(shots=array(REVISION_SHOT), overlay=TEXT, payoff=TEXT, cards=array(CARD),
+               caption=TEXT, voiceover=TEXT, style=TEXT, edit=TEXT, muted=BOOLEAN, audio=BOOLEAN, note=TEXT)
 VARIANT = obj(label=TEXT, prompt=TEXT, caption=TEXT, overlay=TEXT, payoff=TEXT, voiceover=TEXT, style=TEXT,
               seconds={"type": "integer"},
-              audio={"type": "boolean"}, trim_start={"type": "number"}, trim_end={"type": "number"})
+              audio=BOOLEAN, trim_start=NUMBER, trim_end=NUMBER, shots=array(SHOT))
 RUSSIAN = re.compile(r"[А-Яа-яЁё]")
 MODEL_OPTION = obj(key=TEXT, reason=TEXT)
 PROMPTS = obj(variants=array(VARIANT), models=array(MODEL_OPTION), edit=TEXT)
@@ -37,6 +46,21 @@ def text(value, limit):
     if not isinstance(value, str):
         raise ValueError("invalid text")
     return value.strip()[:limit]
+
+
+def parse_shot(value, *, first=False):
+    prompt = text(value["prompt"], 1200)
+    if len(prompt) < 20:
+        raise ValueError("shot prompt too short")
+    join = value["join"]
+    model = value["model"]
+    return {
+        "title": text(value["title"], 55),
+        "prompt": prompt,
+        "seconds": max(3, min(15, int(value["seconds"]))),
+        "join": join if not first and join in TRANSITIONS else "cut",
+        "model": model if model in MODELS else "",
+    }
 
 
 class Codex:
@@ -125,7 +149,8 @@ class Codex:
 
     async def prompts(self, idea, brief, candidates):
         result = await self.ask(
-            "Предложи три разных сценария TikTok на русском, сильнейший первым, 8–15 секунд. "
+            "Предложи три разных сценария TikTok на русском, сильнейший первым. Обычно вся история 12–24 секунды, "
+            "а длительность из брифа имеет приоритет. "
             "Первый кадр сразу показывает предмет или действие, ценность понятна за первые 1–2 секунды. "
             "Дай 2–3 изменения крупности, действия или ракурса по смыслу, заметную развязку в последней трети, "
             "при уместности — визуальный переход, который замыкает ролик. Один ролик — одна мысль. "
@@ -136,14 +161,24 @@ class Codex:
             "Если есть референс, опиши, какие детали сохранить, без @-ссылок и служебных тегов. "
             "overlay — хук до 40 знаков по-русски, payoff — финальная подсказка или результат до 40 знаков "
             "по-русски, отличающийся от хука. Монтаж наложит оба текста сам. "
-            "voiceover — выразительная русская реплика до 100 знаков (до 10 слов, без цифр и хэштегов), "
-            "которая помещается в хронометраж; пустая строка только для визуальной идеи, где речь мешает. "
+            "voiceover — русская речь до 240 знаков (примерно до двух слов в секунду итогового ролика), "
+            "без хэштегов и цифр; пустая строка для визуальной идеи, где речь мешает. "
             "caption — разговорная русская подпись до 280 знаков, одна естественная поисковая фраза по теме "
             "и 1–3 релевантных хэштега по необходимости. Избегай просьб накрутить реакции, нерелевантных тегов "
             "и обещаний вирусности. Не имитируй чужую музыку, лица и водяные знаки. "
             "style — dynamic для быстрого действия, natural для UGC и разговора, product для продукта и деталей. "
             "audio — нужен ли фоновый звук действия. trim_start обычно 0, trim_end не больше 0.3. "
             "edit: hook по умолчанию, mute при прямой просьбе о тишине. "
+            "В shots распиши полную историю: 2–3 сцены, каждая отдельный английский визуальный промпт "
+            "с первой и последней композицией, 4–8 секунд на сцену. Можно выдать одну сцену для одного действия "
+            "или запрошенного короткого клипа. max_scenes из брифа задаёт максимум, а requested_scenes, если указан, "
+            "задаёт точное количество. Общую длительность согласуй с брифом. "
+            "join описывает стык с предыдущей сценой: match — начать с её последнего кадра, "
+            "motion — использовать её как референс движения, cut — самостоятельный кадр. "
+            "Для match опиши непрерывное действие и одинаковые персонажей, камеру, свет и окружение. "
+            "Используй только joins из available_transitions. Первая сцена использует исходный референс, если он задан. "
+            "Не добавляй @-теги. model — предпочтительный ключ из scene_models или пустая строка. "
+            "Рейтинг models относится только к каталогу для первой сцены. "
             "Ранжируй все предложенные модели под первую концепцию с учётом качества исходной картинки, "
             "движения и референса. Предпочитай доступный нативный 1080p. Объясни выбор по-русски.",
             {"idea": idea, "brief": brief, "models": [
@@ -155,10 +190,20 @@ class Codex:
             variants = []
             for version in result["variants"][:3]:
                 option = {key: text(version[key], limit) for key, limit in
-                          {"label": 38, "prompt": 950, "caption": 280, "overlay": 40, "payoff": 40, "voiceover": 100}.items()}
+                          {"label": 38, "prompt": 950, "caption": 280, "overlay": 40, "payoff": 40, "voiceover": 240}.items()}
                 option.update(seconds=max(8, min(15, int(version["seconds"]))), audio=version["audio"] is True,
                               trim_start=max(0, min(1, float(version["trim_start"]))),
                               trim_end=max(0, min(1, float(version["trim_end"]))))
+                limit = brief.get("max_scenes", DEFAULT_SCENES)
+                shots = version["shots"][:limit]
+                requested = brief.get("requested_scenes")
+                if not shots or (requested and len(shots) != requested):
+                    continue
+                option["shots"] = [parse_shot(shot, first=not index) for index, shot in enumerate(shots)]
+                for shot in option["shots"]:
+                    if shot["join"] not in brief.get("available_transitions", TRANSITIONS):
+                        shot["join"] = "cut"
+                option["seconds"] = sum(shot["seconds"] for shot in option["shots"])
                 style = version["style"]
                 option["style"] = style if style in CUT_STYLES else "natural"
                 localized = (option["label"], option["caption"], option["overlay"], option["payoff"])
@@ -178,3 +223,59 @@ class Codex:
             return variants, [{"key": key, "reason": reason} for key, reason in ranking.items()], edit
         except (KeyError, TypeError, ValueError, OverflowError):
             raise ServiceError("Codex не вернул несколько пригодных промптов.") from None
+
+    async def revision(self, brief, images):
+        result = await self.ask(
+            "Составь точный план правки ролика по запросу менеджера. В shots перечисли итоговые сцены по порядку, "
+            "source — номер исходной сцены с единицы, 0 для новой. Для перемонтажа сохраняй source и action=keep. "
+            "Можно удалить сцену, поменять порядок или подрезать начало и конец через trim_in и trim_out в секундах. "
+            "При повторном редактировании trim_in и trim_out — абсолютные отступы от исходного клипа, сохрани прежние, "
+            "если менеджер не просит менять их. Для времени ориентируйся на actual_seconds исходника, если оно есть. "
+            "Для замены картинки action=regenerate, для изменений внутри сцены "
+            "по исходному видео action=edit, для вставки source=0, action=regenerate. "
+            "Отличай плашки монтажа от букв внутри сгенерированного кадра. Для изменения плашек и озвучки "
+            "используй keep для всех затронутых сцен. Фразы можно очищать пустой строкой. Для новых плашек в заданный момент "
+            "добавляй cards: text до 75 знаков, start/end в секундах итогового ролика, position top/center/bottom. "
+            "Копируй неупомянутые cards, при просьбе убрать весь текст очисти overlay, payoff и cards. "
+            "Оставляй edit=hook, если есть текст. Чтобы убрать звук, установи muted=true независимо от edit. "
+            "Оставляй остальные параметры "
+            "как в оригинале. Для keep копируй визуальный промпт. У регенерации prompt — английское описание желаемого "
+            "результата; не проси рисовать плашки. join: cut, match по последнему кадру или motion по предыдущему видео. "
+            "Выбирай только стыки, доступные в available_transitions. При отсутствии модели для видео выбирай regenerate "
+            "вместо edit. На выходе 1–max_scenes сцен. Текст плашек, подпись, озвучка и note по-русски. "
+            "style: dynamic, natural, product. edit: hook, clean или mute. note коротко объясняет план менеджеру.",
+            brief, REVISION, images,
+        )
+        try:
+            values = result["shots"]
+            if not 1 <= len(values) <= brief["max_scenes"]:
+                raise ValueError("wrong number of shots")
+            shots = []
+            for index, value in enumerate(values):
+                shot = parse_shot(value, first=not index)
+                source, action = value["source"], value["action"]
+                if not 0 <= source <= len(brief["shots"]) or action not in {"keep", "regenerate", "edit"}:
+                    raise ValueError("invalid revision action")
+                if not source and action != "regenerate":
+                    raise ValueError("missing source")
+                if shot["join"] not in brief["available_transitions"]:
+                    shot["join"] = "cut"
+                shot.update(source=source, action=action,
+                            trim_in=max(0, min(20, float(value["trim_in"]))),
+                            trim_out=max(0, min(20, float(value["trim_out"]))))
+                shots.append(shot)
+            style, edit = result["style"], result["edit"]
+            if style not in CUT_STYLES or edit not in {"hook", "clean", "mute"}:
+                raise ValueError("invalid montage")
+            values = {key: text(result[key], limit) for key, limit in
+                      {"overlay": 75, "payoff": 75, "caption": 280, "voiceover": 400, "note": 350}.items()}
+            cards = []
+            for card in result["cards"][:6]:
+                start, end = float(card["start"]), float(card["end"])
+                copy = text(card["text"], 75)
+                if copy and 0 <= start < end <= 120 and card["position"] in {"top", "center", "bottom"}:
+                    cards.append({"text": copy, "start": start, "end": end, "position": card["position"]})
+            return {**values, "style": style, "edit": edit, "audio": result["audio"] is True,
+                    "muted": result["muted"] is True, "cards": cards, "shots": shots}
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise ServiceError("Codex вернул неполный план правок. Уточните, что изменить в ролике.") from None

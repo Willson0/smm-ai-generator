@@ -5,10 +5,11 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .media import CUT_STYLES, EDITS
+from .media import CUT_STYLES, EDITS, silent
 from .models import MODELS, duration
 from .providers import ProviderRejected, ServiceError, https_url
 from .storage import WAITING
+from .story import DEFAULT_SCENES, TRANSITIONS
 
 
 LOG = logging.getLogger(__name__)
@@ -20,11 +21,13 @@ STAGES = {
     "pick_prompt": "Выбор промпта", "pick_model": "Выбор модели", "pick_edit": "Выбор монтажа",
     "confirm": "Подтверждение запуска", "generate": "Подготовка к генерации",
     "submitting": "Запуск в Kie AI", "poll": "Генерация в Kie AI", "finish": "Монтаж и публикация",
+    "revise": "План правок", "collect": "Сохранение сцены", "assemble": "Сборка сцен",
     "done": "Готово", "failed": "Ошибка", "cancelled": "Отменено",
 }
 COMMANDS = {
     "start": "Открыть главное меню", "new": "Выбрать режим для нового ролика",
     "auto": "Запустить автоматический режим", "guided": "Запустить режим по шагам",
+    "story": "Создать историю из нескольких сцен", "edit": "Исправить готовый ролик",
     "jobs": "Последние задания", "schedule": "Настроить автозапуск",
     "credits": "Баланс Kie AI", "id": "Показать ID Telegram",
 }
@@ -43,7 +46,10 @@ def summary(data):
     variant = data["variant"]
     cut = CUT_STYLES.get(variant.get("style"))
     edit = " · ".join(filter(None, (cut, EDITS[data["edit"]])))
-    lines = [data["idea"]["title"], f'{MODELS[model].name} · {duration(model, variant["seconds"])} с · 9:16', edit]
+    shots = variant.get("shots")
+    format_text = (f'{len(shots)} сцен · ≈{variant["seconds"]} с · 9:16' if shots else
+                   f'{MODELS[model].name} · {duration(model, variant["seconds"])} с · 9:16')
+    lines = [data["idea"]["title"], format_text, edit]
     if data["edit"] == "hook" and variant["overlay"]:
         lines.append(f'Текст на экране — {variant["overlay"]}')
     return "\n".join(lines)
@@ -114,6 +120,21 @@ class Bot:
             mode = command[1:]
             self.store.put(f"mode:{key}", mode)
             await self.enqueue(chat, sender, mode, self.text_brief(arg, thread), update["update_id"])
+        elif command == "/story":
+            count, _, subject = arg.strip().partition(" ")
+            maximum = getattr(self.config, "max_scenes", DEFAULT_SCENES)
+            brief = self.text_brief(arg, thread)
+            brief["requested_scenes"] = min(3, maximum)
+            if count.isascii() and count.isdigit():
+                if len(count) != 1 or not 1 <= int(count) <= maximum:
+                    await self.telegram.send(chat, f"Доступно от 1 до {maximum} сцен.", thread=thread)
+                    return
+                brief = self.text_brief(subject, thread)
+                brief["requested_scenes"] = int(count)
+            await self.enqueue(chat, sender, "auto", brief, update["update_id"])
+        elif command == "/edit":
+            prefix, _, instruction = arg.strip().partition(" ")
+            await self.request_edit(chat, sender, thread, key, prefix, instruction, update["update_id"])
         elif command == "/jobs":
             await self.jobs(chat, sender, thread)
         elif command == "/credits":
@@ -127,6 +148,10 @@ class Bot:
         elif command:
             await self.menu(chat, thread)
         else:
+            pending = self.store.setting(f"edit:{key}")
+            if pending and text:
+                await self.request_edit(chat, sender, thread, key, pending, text, update["update_id"])
+                return
             brief = await self.brief(message, thread)
             if brief:
                 mode = self.store.setting(f"mode:{key}")
@@ -183,14 +208,36 @@ class Bot:
             self.mode_rows("mode"), thread,
         )
 
+    async def request_edit(self, chat, owner, thread, key, prefix, instruction, update_id):
+        if not re.fullmatch(r"[0-9a-f]{8,32}", prefix):
+            await self.telegram.send(chat, "Откройте готовый ролик через /jobs и нажмите «Исправить ролик» "
+                                    "или отправьте /edit ID что изменить.", thread=thread)
+            return
+        parent = self.store.completed(prefix, chat, owner, thread)
+        if not parent:
+            await self.telegram.send(chat, "Готовый ролик с этим ID здесь не найден.", thread=thread)
+            return
+        if not instruction.strip():
+            self.store.put(f"edit:{key}", parent["id"])
+            await self.telegram.send(chat, "Напишите правку одним сообщением. Например: убери первую плашку, "
+                                    "оставь звук и сократи вторую сцену на секунду.", thread=thread)
+            return
+        brief = {"text": instruction.strip()[:5000], "thread": thread, "parent_id": parent["id"]}
+        with self.store.transaction():
+            job = self.store.insert(chat, owner, parent["mode"], brief, update_id)
+            self.store.set(f"edit:{key}", None)
+        await self.announce(job)
+
     async def enqueue(self, chat, owner, mode, brief, update_id=None):
         job = self.store.create(chat, owner, mode, brief, update_id)
         await self.announce(job)
 
     async def announce(self, job):
         label = f'{MODES[job["mode"]]} · {job["id"][:8]}'
+        message = ("Codex готовит правку по сохранённым сценам." if job["data"].get("parent_id")
+                   else "Codex ищет идеи и проверяет источники.")
         await self.telegram.send(
-            job["chat"], f"{label}\nЗадание принято. Codex ищет идеи и проверяет источники.",
+            job["chat"], f"{label}\nЗадание принято. {message}",
             [[button("Отменить", choice(job, "cancel"))]], job["data"].get("thread"),
         )
 
@@ -226,6 +273,11 @@ class Bot:
         if len(values) == 4 and values[0] == "job" and ID_PATTERN.fullmatch(values[1]):
             job = self.store.get(values[1])
             if job and job["chat"] == chat and job["owner"] == sender:
+                if values[3] == "edit" and job["stage"] == "done" and job["data"].get("thread") == thread:
+                    await self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
+                    key = f"{chat}:{sender}:{thread or 0}"
+                    await self.request_edit(chat, sender, thread, key, job["id"], "", update_id)
+                    return
                 reply = self.select(job, values[2], values[3])
                 await self.telegram.call("answerCallbackQuery", callback_query_id=query["id"], text=reply)
                 if values[3] == "open":
@@ -244,16 +296,18 @@ class Bot:
         if value == "open":
             return "Текущий статус"
         if value == "cancel":
-            if stage in WAITING or stage in {"research", "prompts", "generate"}:
+            if stage in WAITING or stage in {"research", "prompts", "revise", "generate"}:
                 self.store.move(job, "cancelled", notify=True)
                 return "Выбор сохранён"
             return "Отмена доступна до отправки задания в Kie."
         if stage != expected:
             return "Этот этап уже пройден. Откройте /jobs."
-        if stage == "failed" and value == "resume" and data.get("task_id") and data.get("can_resume", True):
-            self.store.move(job, "poll", deadline=time.time() + self.config.kie_timeout_minutes * 60,
-                            download_attempts=0, notify=True)
-            return "Выбор сохранён"
+        if stage == "failed" and value == "resume" and data.get("can_resume", True):
+            target = data.get("retry_stage") or ("poll" if data.get("task_id") else None)
+            if target:
+                self.store.move(job, target, deadline=time.time() + self.config.kie_timeout_minutes * 60,
+                                download_attempts=0, retry_stage=None, notify=True)
+                return "Выбор сохранён"
         if stage == "confirm" and value == "run":
             self.store.move(job, "generate")
             return "Выбор сохранён"
@@ -361,6 +415,8 @@ class Bot:
             for index, variant in enumerate(data["variants"], 1):
                 values.append(f'{index}. {variant["label"]} · {variant["seconds"]} с\n'
                               f'{variant["prompt"][:650]}' + (f'\nОзвучка — {variant["voiceover"]}' if variant.get("voiceover") else ""))
+                if variant.get("shots"):
+                    values.append(" → ".join(shot["title"] for shot in variant["shots"]))
                 rows.append([button(f'{index}. {variant["label"]}', choice(job, str(index - 1)))])
         elif stage == "pick_model":
             for index, entry in enumerate(data["models"]):
@@ -373,12 +429,26 @@ class Bot:
                 label = CUT_STYLES[style] if edit == "hook" and style else EDITS[edit]
                 rows.append([button(("★ " if not index else "") + label, choice(job, str(index)))])
         elif stage == "confirm":
-            values.append(summary(data) + "\nПри запуске Kie AI спишет кредиты.")
-            if data["variant"].get("voiceover") and data["edit"] != "mute":
-                values.append("Для озвучки будет отдельное задание Kie AI.")
+            values.append(summary(data))
+            if data.get("revision_note"):
+                values.append(data["revision_note"])
+            shots = data["variant"].get("shots")
+            if shots:
+                paid = sum(shot.get("action") != "keep" for shot in shots)
+                values.append(f"Новых видеозаданий Kie AI — {paid}.")
+                values.extend(f"{number + 1}. {shot['title']} · {TRANSITIONS[shot['join']]}"
+                              for number, shot in enumerate(shots))
+            else:
+                values.append("При запуске Kie AI спишет кредиты.")
+            if data["variant"].get("voiceover") and not silent(data["variant"], data["edit"]):
+                values.append("Если понадобится новая озвучка, бот создаст отдельное задание Kie AI.")
             rows.append([button("Запустить генерацию", choice(job, "run"))])
         elif stage == "poll":
-            values.append(f'{MODELS[data["model"]["key"]].name} · задача Kie {data["task_id"]}')
+            model = data.get("active_model", data["model"]["key"])
+            shots = data["variant"].get("shots")
+            if shots:
+                values.append(f'Сцена {data.get("scene_index", 1)} из {len(shots)}')
+            values.append(f'{MODELS[model].name} · задача Kie {data["task_id"]}')
         elif stage == "done":
             url = f'{self.config.public_url}/r/{job["id"]}/'
             note = data.get("reference_notes", "")
@@ -389,10 +459,11 @@ class Bot:
                 values.append(note)
             if self.config.public_url.startswith("https://"):
                 rows.append([{"text": "Открыть ролик и промпт", "url": url}])
+            rows.append([button("Исправить ролик", choice(job, "edit"))])
         elif stage == "failed":
             values.append(data.get("error", "Проверьте /jobs."))
-            if data.get("task_id") and data.get("can_resume", True):
-                rows.append([button("Продолжить ожидание", choice(job, "resume"))])
-        if stage in WAITING or stage in {"research", "prompts", "generate"}:
+            if (data.get("task_id") or data.get("retry_stage")) and data.get("can_resume", True):
+                rows.append([button("Продолжить обработку", choice(job, "resume"))])
+        if stage in WAITING or stage in {"research", "prompts", "revise", "generate"}:
             rows.append([button("Отменить", choice(job, "cancel"))])
         await self.telegram.send(job["chat"], "\n\n".join([title, *values]), rows, data.get("thread"))

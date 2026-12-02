@@ -66,6 +66,57 @@ async def probe(workspace, filename):
     return info
 
 
+async def extract_story_frame(workspace, source, target, *, last=False, trim_out=0):
+    seek = ["-sseof", str(-0.5 - trim_out)] if last else []
+    limit = (["-t", "0.5"] if trim_out else []) if last else ["-frames:v", "1"]
+    await ffmpeg(workspace, *seek, *SAFE_INPUT, str(source), *limit, "-map", "0:v:0",
+                 "-vf", "scale=720:1280:force_original_aspect_ratio=increase:force_divisible_by=2,"
+                 "crop=720:1280,setsar=1",
+                 "-update", "1", str(target))
+    if not target.is_file():
+        raise ServiceError("FFmpeg не смог извлечь опорный кадр сцены.")
+
+
+async def assemble_story(workspace, shots):
+    inputs, filters, segments = [], [], []
+    has_audio = False
+    for index, (path, shot) in enumerate(shots):
+        info = await probe(workspace, str(path))
+        try:
+            seconds = float(info.get("format", {}).get("duration"))
+        except (TypeError, ValueError):
+            seconds = 0
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ServiceError(f"Не удалось определить длительность сцены {index + 1}.")
+        start = shot.get("trim_in", 0)
+        end = seconds - shot.get("trim_out", 0)
+        if end - start < 0.3:
+            raise ServiceError(f"Обрезка оставляет меньше 0,3 с в сцене {index + 1}.")
+        inputs.extend(("-threads", "2", *SAFE_INPUT, str(path)))
+        filters.append(
+            f"[{index}:v:0]trim=start={start}:end={end},setpts=PTS-STARTPTS,"
+            "scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2,"
+            f"crop=1080:1920,setsar=1,fps=30,format=yuv420p[v{index}]"
+        )
+        length = end - start
+        if any(stream["codec_type"] == "audio" for stream in info["streams"]):
+            has_audio = True
+            audio = (f"[{index}:a:0]atrim=start={start}:end={end},asetpts=PTS-STARTPTS,"
+                     "aformat=sample_rates=48000:channel_layouts=stereo,apad")
+        else:
+            audio = "anullsrc=r=48000:cl=stereo"
+        filters.append(f"{audio},atrim=duration={length}[a{index}]")
+        segments.append(f"[v{index}][a{index}]")
+    filters.append(f"{''.join(segments)}concat=n={len(shots)}:v=1:a=1[video][audio]")
+    audio_options = ["-map", "[audio]", "-c:a", "aac", "-b:a", "192k"] if has_audio else []
+    if not has_audio:
+        filters.append("[audio]anullsink")
+    await ffmpeg(workspace, *inputs, "-filter_complex_threads", "2", "-filter_complex", ";".join(filters),
+                 "-map", "[video]", *audio_options, "-c:v", "libx264", "-threads:v", "2",
+                 "-preset", "fast", "-crf", "16", "-movflags", "+faststart", "story.tmp.mp4")
+    (workspace / "story.tmp.mp4").replace(workspace / "generated.mp4")
+
+
 async def social_media(url, workspace):
     if not https_url(url) or urlsplit(url).hostname not in SOCIAL_HOSTS:
         return None
@@ -86,7 +137,7 @@ async def social_media(url, workspace):
     return path if path.is_file() else None
 
 
-async def prepare_reference(workspace, source, kind):
+async def prepare_reference(workspace, source, kind, *, video_limit=8, make_frames=True):
     info = await probe(workspace, source.name)
     if kind == "image":
         await ffmpeg(workspace, *SAFE_INPUT, source.name, "-frames:v", "1", "-vf",
@@ -96,16 +147,18 @@ async def prepare_reference(workspace, source, kind):
     length = float(info.get("format", {}).get("duration", 0))
     if length < 2:
         raise ServiceError("Для видеореференса пришлите ролик длительностью от 2 секунд.")
-    await ffmpeg(workspace, *SAFE_INPUT, source.name, "-t", "8", "-vf",
+    await ffmpeg(workspace, *SAFE_INPUT, source.name, "-t", str(video_limit), "-vf",
                  "scale=540:960:force_original_aspect_ratio=decrease:force_divisible_by=2,"
                  "pad=540:960:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30",
                  "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                  "-b:v", "1800k", "-maxrate", "2300k", "-bufsize", "2500k",
                  "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", "reference.mp4")
     frames = []
+    if not make_frames:
+        return workspace / "reference.mp4", frames
     for index, ratio in enumerate((0.08, 0.35, 0.65, 0.9), 1):
         name = f"frame-{index}.jpg"
-        await ffmpeg(workspace, "-ss", str(min(length, 8) * ratio), *SAFE_INPUT, "reference.mp4",
+        await ffmpeg(workspace, "-ss", str(min(length, video_limit) * ratio), *SAFE_INPUT, "reference.mp4",
                      "-frames:v", "1", "-vf", "scale=360:-2", "-update", "1", name)
         if (workspace / name).is_file():
             frames.append(workspace / name)
@@ -159,6 +212,10 @@ async def voice_duration(workspace):
     return seconds
 
 
+def silent(variant, edit):
+    return edit == "mute" or variant.get("muted", False)
+
+
 async def edit_video(workspace, destination, variant, edit, font, *, with_voice=False):
     info = await probe(workspace, "generated.mp4")
     try:
@@ -180,12 +237,18 @@ async def edit_video(workspace, destination, variant, edit, font, *, with_voice=
     video_out = "[cut]" if graph else "[0:v]"
     input_index = 1
     if edit == "hook":
-        for name, copy, begin, until, position in (
-            ("hook", variant["overlay"], 0, min(2.7, seconds_out * 0.4) if profile else 2.7, "0.19"),
-            ("payoff", variant.get("payoff", ""), seconds_out * 0.67, seconds_out, "0.62"),
-        ):
-            if not copy.strip():
+        positions = {"top": "0.19", "center": "0.42", "bottom": "0.62"}
+        cues = [
+            (variant["overlay"], 0, min(2.7, seconds_out * 0.4) if profile else 2.7, positions["top"]),
+            (variant.get("payoff", ""), seconds_out * 0.67, seconds_out, positions["bottom"]),
+        ]
+        cues.extend((card["text"], card["start"], card["end"], positions[card["position"]])
+                    for card in variant.get("cards", []))
+        for index, (copy, begin, until, position) in enumerate(cues):
+            if not copy.strip() or begin >= seconds_out:
                 continue
+            name = f"card{index}"
+            until = min(until, seconds_out)
             if not graph:
                 graph.append(f"[0:v]{','.join(filters)}[portrait]")
                 video_out = "[portrait]"
@@ -196,6 +259,8 @@ async def edit_video(workspace, destination, variant, edit, font, *, with_voice=
             video_out = f"[{name}]"
             input_index += 1
     has_audio = any(stream["codec_type"] == "audio" for stream in info["streams"])
+    muted = silent(variant, edit)
+    with_voice = with_voice and not muted
     if with_voice:
         speed = max(1, (await voice_duration(workspace)) / max(0.1, seconds_out - 0.22))
         args.extend((*SAFE_AUDIO_INPUT, "voice.mp3"))
@@ -215,7 +280,7 @@ async def edit_video(workspace, destination, variant, edit, font, *, with_voice=
                  "-crf", "18" if profile else "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart"))
     if with_voice:
         args.extend(("-map", "[sound]", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"))
-    elif edit != "mute" and has_audio and ("voiceover" not in variant or variant["audio"]):
+    elif not muted and has_audio and ("voiceover" not in variant or variant["audio"]):
         args.extend(("-map", "0:a:0", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
                      "-c:a", "aac", "-b:a", "160k", "-ar", "48000"))
     await ffmpeg(workspace, *args, "edited.mp4")

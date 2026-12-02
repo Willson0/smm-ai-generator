@@ -4,10 +4,11 @@ import shutil
 import time
 import traceback
 
-from .media import edit_video, prepare_reference, social_media
-from .models import MODELS, compatible, payload, voice_payload
+from .media import assemble_story, edit_video, extract_story_frame, prepare_reference, probe, silent, social_media
+from .models import MODELS, compatible, duration, payload, voice_payload
 from .providers import ProviderRejected, ServiceError, download
 from .report import render
+from .story import DEFAULT_SCENES, archive, available_transitions, choose_model, shot_for_agent, shot_path
 
 
 LOG = logging.getLogger(__name__)
@@ -35,7 +36,8 @@ class Pipeline:
             except ServiceError as error:
                 if job["stage"] == "finish":
                     LOG.warning("Обработка результата Kie, задача %s — %s", job["id"], error)
-                self.storage.move(job, "failed", error=str(error), notify=True)
+                retry = job["stage"] if job["stage"] in {"revise", "generate", "collect", "assemble", "finish"} else None
+                self.storage.move(job, "failed", error=str(error), notify=True, retry_stage=retry)
             except Exception as error:
                 # The exception text and locals can contain a signed media URL.
                 location = " -> ".join(
@@ -48,7 +50,9 @@ class Pipeline:
                     self.storage.move(current, "failed", error="Проверьте историю заданий Kie перед повторным запуском.",
                                       notify=True)
                 else:
-                    self.storage.move(job, "failed", error="Внутренняя ошибка на этапе обработки.", notify=True)
+                    retry = job["stage"] if job["stage"] in {"revise", "generate", "collect", "assemble", "finish"} else None
+                    self.storage.move(job, "failed", error="Внутренняя ошибка на этапе обработки.",
+                                      notify=True, retry_stage=retry)
 
     def workspace(self, job):
         path = self.config.data / "work" / job["id"]
@@ -102,7 +106,11 @@ class Pipeline:
     async def prompts(self, job):
         data = job["data"]
         variants, models, edit = await self.codex.prompts(
-            data["idea"], {"text": data["text"], "kind": data["kind"], "reference": data["reference_notes"]},
+            data["idea"], {"text": data["text"], "kind": data["kind"], "reference": data["reference_notes"],
+                           "max_scenes": getattr(self.config, "max_scenes", DEFAULT_SCENES),
+                           "requested_scenes": data.get("requested_scenes"),
+                           "available_transitions": available_transitions(self.config.kie_models),
+                           "scene_models": {key: MODELS[key].kinds for key in self.config.kie_models}},
             data["candidates"]
         )
         if job["mode"] == "auto":
@@ -110,16 +118,136 @@ class Pipeline:
         else:
             self.storage.move(job, "pick_prompt", notify=True, variants=variants, models=models, recommended_edit=edit)
 
+    async def revision_sources(self, parent):
+        data = parent["data"]
+        items = data.get("scenes")
+        if items:
+            return items
+        target = shot_path(self.config.data, parent["id"], 1)
+        if not target.is_file():
+            url = data.get("result_url")
+            if not url:
+                raise ServiceError("У этого старого ролика отсутствует исходник Kie.")
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                await download(self.session, url, target, 250 * 1024 * 1024)
+            except ServiceError:
+                try:
+                    record = await self.kie.record(data["task_id"])
+                    await download(self.session, self.kie.result_url(record), target, 250 * 1024 * 1024)
+                except (KeyError, ServiceError):
+                    raise ServiceError("Исходник старого ролика недоступен. Новые исходники сохраняются на сервере.") from None
+        return [{**shot_for_agent({"title": data["idea"]["title"], **data["variant"]}),
+                 "model": data["model"]["key"], "task_id": data.get("task_id"), "join": "cut",
+                 "trim_in": 0, "trim_out": 0}]
+
+    async def revise(self, job):
+        data = job["data"]
+        parent = self.storage.get(data["parent_id"])
+        items = await self.revision_sources(parent)
+        workspace = self.workspace(job)
+        frames = []
+        for number in range(1, len(items) + 1):
+            source = shot_path(self.config.data, parent["id"], number)
+            if not source.is_file():
+                raise ServiceError(f"Исходник сцены {number} недоступен.")
+            frame = workspace / f"revision-{number:02d}.jpg"
+            if not frame.is_file():
+                await extract_story_frame(workspace, source, frame)
+            frames.append(frame)
+        original = parent["data"]
+        plan = await self.codex.revision({
+            "request": data["text"], "idea": original["idea"],
+            "shots": [shot_for_agent(item) for item in items],
+            "montage": {key: original["variant"].get(key) for key in ("overlay", "payoff", "cards", "caption", "voiceover", "style", "audio", "muted")},
+            "edit": original["edit"], "max_scenes": getattr(self.config, "max_scenes", DEFAULT_SCENES),
+            "models": {key: MODELS[key].kinds for key in self.config.kie_models},
+            "available_transitions": available_transitions(self.config.kie_models),
+        }, frames)
+        shots = plan.pop("shots")
+        for shot in shots:
+            if shot["action"] == "keep":
+                previous = items[shot["source"] - 1]
+                actual = previous.get("actual_seconds")
+                if actual and actual - shot["trim_in"] - shot["trim_out"] < 0.3:
+                    raise ServiceError(f'Обрезка оставляет меньше 0,3 с в исходной сцене {shot["source"]}.')
+                shot.update(title=previous["title"], prompt=previous["prompt"],
+                            seconds=previous["seconds"], model=previous["model"],
+                            task_id=previous.get("task_id"))
+        edit = plan.pop("edit")
+        note = plan.pop("note")
+        variant = {**original["variant"], **plan, "seconds": sum(shot["seconds"] for shot in shots), "shots": shots}
+        needs_video = any(shot["action"] != "keep" for shot in shots)
+        needs_voice = bool(variant.get("voiceover") and not silent(variant, edit))
+        parent_voice = self.config.data / "sources" / parent["id"] / "voice.mp3"
+        if needs_voice and parent_voice.is_file() and variant["voiceover"] == original["variant"].get("voiceover"):
+            await asyncio.to_thread(archive, parent_voice, workspace / "voice.mp3")
+            needs_voice = False
+        state = "confirm" if job["mode"] == "guided" and (needs_video or needs_voice) else "generate"
+        self.storage.move(job, state, notify=state == "confirm", idea=original["idea"], variant=variant,
+                          edit=edit, model=original["model"], kind="text", reference_name=None, revision_note=note,
+                          request=original.get("request"))
+
+    async def scene_request(self, job, shot, number):
+        data = job["data"]
+        workspace = self.workspace(job)
+        selected = data["model"]["key"]
+        use_selected = not data.get("parent_id") and (job["mode"] == "guided" or number == 1)
+        preferred = (selected, shot["model"]) if use_selected else (shot["model"], selected)
+        join = shot["join"]
+        kind, reference, transform = "text", None, False
+        if shot.get("action") == "edit":
+            kind = "video"
+            source = shot_path(self.config.data, data["parent_id"], shot["source"])
+            transform = True
+        elif number > 1 and join == "motion":
+            kind = "video"
+            source = shot_path(self.config.data, job["id"], number - 1)
+        elif number > 1 and join == "match":
+            kind = "image"
+            previous = shot_path(self.config.data, job["id"], number - 1)
+            reference = previous.with_suffix(".last.jpg")
+            if not reference.is_file():
+                await extract_story_frame(workspace, previous, reference, last=True,
+                                          trim_out=data["scenes"][-1].get("trim_out", 0))
+        elif number == 1 and data.get("reference_name"):
+            kind, reference = data["kind"], workspace / data["reference_name"]
+        if kind == "video" and reference is None:
+            staging = workspace / f"reference-{number:02d}"
+            staging.mkdir(exist_ok=True)
+            copied = staging / "input.mp4"
+            await asyncio.to_thread(archive, source, copied)
+            reference, _ = await prepare_reference(staging, copied, "video", video_limit=15 if transform else 8,
+                                                   make_frames=False)
+        model = choose_model(self.config.kie_models, kind, *(("seedance25", *preferred) if transform else preferred),
+                             first_frame=join == "match" and number > 1 and not transform)
+        reference_url = await self.kie.upload(reference, f'{job["id"]}-s{number:02d}') if reference else None
+        request = payload(model, {**data["variant"], "prompt": shot["prompt"], "seconds": shot["seconds"]}, kind, reference_url)
+        if transform and model == "seedance25":
+            info = await probe(workspace, str(reference))
+            if float(info.get("format", {}).get("duration", 0)) >= 4:
+                request["input"].update(omni_reference_task_type="edit", aspect_ratio="adaptive", duration=-1)
+        return model, request
+
     async def generate(self, job):
         data = job["data"]
+        shots = data["variant"].get("shots")
+        number = data.get("scene_index", 1)
+        if shots and shots[number - 1].get("action") == "keep":
+            await self.collect(job)
+            return
         credits = await self.kie.credits()
         if credits < self.config.kie_min_credits:
             raise ServiceError(f"Недостаточно кредитов Kie AI. Текущий баланс — {credits}.")
-        reference_url = None
-        if data["reference_name"]:
-            reference_url = await self.kie.upload(self.workspace(job) / data["reference_name"], job["id"])
-        request = payload(data["model"]["key"], data["variant"], data["kind"], reference_url)
-        if not self.storage.move(job, "submitting", request=request):
+        if shots:
+            model, request = await self.scene_request(job, shots[number - 1], number)
+        else:
+            model = data["model"]["key"]
+            reference_url = None
+            if data["reference_name"]:
+                reference_url = await self.kie.upload(self.workspace(job) / data["reference_name"], job["id"])
+            request = payload(model, data["variant"], data["kind"], reference_url)
+        if not self.storage.move(job, "submitting", request=request, active_model=model, retry_stage=None):
             return
         submitting = self.storage.get(job["id"])
         try:
@@ -148,20 +276,63 @@ class Pipeline:
     async def poll(self, job):
         data = job["data"]
         if time.time() >= data["deadline"]:
-            raise ServiceError("Истекло время ожидания Kie. Нажмите «Продолжить ожидание» для той же задачи.")
+            raise ServiceError("Истекло время ожидания Kie. Нажмите «Продолжить обработку» для той же задачи.")
         try:
             record = await self.kie.record(data["task_id"])
         except ServiceError:
             self.storage.move(job, "poll", delay=30, notify=None)
             return
-        if record["state"] == "fail":
+        state = record.get("state") if isinstance(record, dict) else None
+        if state == "fail":
             self.storage.move(job, "failed", notify=True, can_resume=False,
                               error=f"Kie завершил генерацию с ошибкой. {str(record.get('failMsg') or '')[:350]}")
             return
-        if record["state"] == "success":
-            self.storage.move(job, "finish", result_url=self.kie.result_url(record))
+        if state == "success":
+            stage = "collect" if data["variant"].get("shots") else "finish"
+            self.storage.move(job, stage, result_url=self.kie.result_url(record))
             return
         self.storage.move(job, "poll", delay=12, notify=None)
+
+    async def collect(self, job):
+        data = job["data"]
+        shots = data["variant"]["shots"]
+        number = data.get("scene_index", 1)
+        shot = shots[number - 1]
+        target = shot_path(self.config.data, job["id"], number)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        reused = shot.get("action") == "keep"
+        if reused:
+            source = shot_path(self.config.data, data["parent_id"], shot["source"])
+            await asyncio.to_thread(archive, source, target)
+            entry = {**shot, "reused": True}
+        else:
+            if not target.is_file():
+                try:
+                    await download(self.session, data["result_url"], target, 250 * 1024 * 1024)
+                except ServiceError:
+                    attempts = data.get("download_attempts", 0) + 1
+                    if attempts < 3:
+                        self.storage.move(job, "collect", delay=15, download_attempts=attempts)
+                        return
+                    raise
+            request = data["request"]
+            entry = {**shot, "model": data["active_model"], "task_id": data["task_id"],
+                     "requested_seconds": request["input"]["duration"], "provider_prompt": request["input"]["prompt"]}
+        info = await probe(self.workspace(job), str(target))
+        try:
+            entry["actual_seconds"] = round(float(info.get("format", {}).get("duration")), 2)
+        except (ValueError, TypeError):
+            pass
+        stage = "assemble" if number == len(shots) else "generate"
+        self.storage.move(job, stage, scenes=[*data.get("scenes", []), entry], scene_index=number + 1,
+                          task_id=None, result_url=None, download_attempts=0, submit_retries=0, retry_stage=None)
+
+    async def assemble(self, job):
+        data = job["data"]
+        await assemble_story(self.workspace(job), [
+            (shot_path(self.config.data, job["id"], number), shot) for number, shot in enumerate(data["scenes"], 1)
+        ])
+        self.storage.move(job, "finish", retry_stage=None)
 
     async def start_voice(self, job):
         if not self.storage.move(job, "finish", voice_status="submitting"):
@@ -212,12 +383,17 @@ class Pipeline:
                     self.storage.move(job, "finish", delay=15, download_attempts=attempts)
                     return
                 raise
+        if not data.get("scenes"):
+            await asyncio.to_thread(archive, original, shot_path(self.config.data, job["id"], 1))
         with_voice = False
         voice_note = data.get("voice_note", "")
-        if data["variant"].get("voiceover") and data["edit"] != "mute":
+        if data["variant"].get("voiceover") and not silent(data["variant"], data["edit"]):
             voice_status = data.get("voice_status")
             if voice_status is None:
-                await self.start_voice(job)
+                if (workspace / "voice.mp3").is_file():
+                    self.storage.move(job, "finish", voice_status="ready")
+                else:
+                    await self.start_voice(job)
                 return
             if voice_status == "polling":
                 await self.poll_voice(job, workspace)
@@ -238,6 +414,9 @@ class Pipeline:
             LOG.warning("Монтаж с озвучкой, задача %s — %s", job["id"], error)
             video = await edit_video(workspace, public, data["variant"], data["edit"], self.font)
             voice_note = "Не удалось добавить русскую озвучку при монтаже."
+        if video["voiceover"]:
+            await asyncio.to_thread(archive, workspace / "voice.mp3",
+                                    self.config.data / "sources" / job["id"] / "voice.mp3")
         video["voice_note"] = voice_note
         render(job, public, video)
         self.storage.move(job, "done", notify=True, video=video)
