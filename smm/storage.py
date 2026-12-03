@@ -5,8 +5,9 @@ import uuid
 from contextlib import contextmanager
 
 
-WAITING = {"pick_idea", "pick_prompt", "pick_model", "pick_edit", "confirm"}
-STEPS = ("research", "prompts", "revise", "generate", "repair", "poll", "collect", "assemble", "check_story", "story_voice", "finish")
+WAITING = {"pick_idea", "pick_prompt", "pick_model", "pick_edit", "confirm", "media_confirm"}
+STEPS = ("research", "prompts", "revise", "generate", "repair", "poll", "collect", "assemble", "check_story",
+         "story_voice", "finish", "media_submit", "media_poll", "media_collect", "montage")
 
 
 class Storage:
@@ -67,7 +68,9 @@ class Storage:
     def insert(self, chat, owner, mode, brief, update_id=None):
         now = time.time()
         job_id = uuid.uuid4().hex
-        stage = "revise" if brief.get("parent_id") else "research"
+        stage = {"audio": "media_confirm", "video": "media_confirm", "montage": "montage"}.get(mode)
+        if stage is None:
+            stage = "revise" if brief.get("parent_id") else "research"
         self.db.execute(
             "INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)",
             (job_id, chat, owner, mode, stage, json.dumps(brief, ensure_ascii=False), now, now, 0),
@@ -80,14 +83,17 @@ class Storage:
         with self.db:
             return self.insert(chat, owner, mode, brief, update_id)
 
-    def move(self, job, stage, *, delay=0, notify=False, **values):
-        with self.db:
-            changed = self.db.execute(
-                "UPDATE jobs SET stage=?, data=?, ready_at=?, notify=COALESCE(?, notify) WHERE id=? AND stage=?",
-                (stage, json.dumps({**job["data"], **values}, ensure_ascii=False),
-                 time.time() + delay, None if notify is None else int(notify), job["id"], job["stage"]),
-            )
+    def update_job(self, job, stage, *, delay=0, notify=False, **values):
+        changed = self.db.execute(
+            "UPDATE jobs SET stage=?, data=?, ready_at=?, notify=COALESCE(?, notify) WHERE id=? AND stage=?",
+            (stage, json.dumps({**job["data"], **values}, ensure_ascii=False),
+             time.time() + delay, None if notify is None else int(notify), job["id"], job["stage"]),
+        )
         return changed.rowcount == 1
+
+    def move(self, job, stage, **options):
+        with self.db:
+            return self.update_job(job, stage, **options)
 
     def next_job(self):
         slots = ",".join("?" for _ in STEPS)

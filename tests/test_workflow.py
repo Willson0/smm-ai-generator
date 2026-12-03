@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import aiohttp
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
 
 from smm.bot import Bot, choice
 from smm.media import edit_video, ffmpeg, font_path, prepare_reference, probe
@@ -20,6 +21,7 @@ from smm.providers import Kie, ProviderRejected, ServiceError
 from smm.report import application
 from smm.storage import Storage
 from smm.story import shot_path
+from smm.studio import request_for
 from smm.voice import VOICE_MODEL, voice_payload
 
 
@@ -436,6 +438,110 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("использовано 37%", message)
         self.assertIn("осталось 63%", message)
         self.assertIn("(ЕКБ)", message)
+
+    async def studio_update(self, update_id, **message):
+        await self.bot.update({"update_id": update_id, "message": {
+            "from": {"id": 22}, "chat": {"id": 11}, **message,
+        }})
+
+    async def test_audio_studio_preserves_settings_and_suno_downloads_all_tracks(self):
+        await self.studio_update(1, text="/audio suno")
+        await self.studio_update(2, text='{"model":"V6","custom_mode":true,"instrumental":false,'
+                                         '"title":"Короткий трек","style":"lo-fi","vocal_gender":"f",'
+                                         '"lyrics":"Наш текст","duration":25,"weirdness_constraint":0.29}')
+        await self.studio_update(3, text="/render")
+        [job] = self.store.recent(11, 22)
+        self.assertEqual(job["stage"], "media_confirm")
+        self.kie.submit.assert_not_awaited()
+        self.assertEqual(self.bot.select(job, "media_confirm", "run"), "Выбор сохранён")
+        self.assertNotEqual(self.bot.select(self.store.get(job["id"]), "media_confirm", "run"), "Выбор сохранён")
+        await self.step(job["id"], "media_submit")
+        request = self.kie.submit.await_args.args[0]
+        self.assertEqual(request["model"], "ai-music-api/generate")
+        self.assertEqual(request["input"], job["data"]["studio_inputs"])
+        self.kie.record.return_value = {"state": "success", "response": {"data": [
+            {"audio_url": "https://example.org/one.wav"}, {"audio_url": "https://example.org/two.wav"},
+        ]}}
+        await self.step(job["id"], "media_poll")
+        with wave.open(str(self.root / "source.wav"), "wb") as audio:
+            audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            audio.writeframes(b"\x00\x00" * 8000)
+
+        async def sample_download(_session, _url, target, _maximum):
+            shutil.copyfile(self.root / "source.wav", target)
+
+        with patch("smm.pipeline.download", side_effect=sample_download):
+            await self.step(job["id"], "media_collect")
+        async with TestClient(TestServer(application(self.store, self.root))) as client:
+            url = f'/r/{job["id"]}/'
+            async with client.get(url) as page:
+                self.assertEqual(page.status, 200)
+                self.assertIn("asset-02.wav", await page.text())
+            async with client.get(url + "asset-02.wav?download=1") as file:
+                self.assertEqual(file.status, 200)
+                self.assertIn("attachment", file.headers["Content-Disposition"])
+                self.assertEqual((await file.read())[:4], b"RIFF")
+            async with client.get(url + "asset-03.wav") as missing:
+                self.assertEqual(missing.status, 404)
+
+    async def test_video_studio_submits_advanced_parameters_and_uploaded_reference(self):
+        await self.studio_update(1, text="/video kling4")
+        await self.studio_update(2, photo=[{"file_id": "frame", "file_size": 1024}])
+        await self.studio_update(3, text='{"prompt":"Start at @first_frame","first_frame_url":"@file1",'
+                                         '"duration":10,"resolution":"4k","dynamic_range":"hdr","aspect_ratio":"16:9"}')
+        await self.studio_update(4, text="/render")
+        [job] = self.store.recent(11, 22)
+        self.bot.select(job, "media_confirm", "run")
+        self.telegram.file = AsyncMock(side_effect=lambda _, target: target.write_bytes(b"fixture"))
+        self.kie.upload = AsyncMock(return_value="https://example.org/frame.jpg")
+        await self.step(job["id"], "media_submit")
+        request = self.kie.submit.await_args.args[0]
+        self.assertEqual(request["input"]["first_frame_url"], "https://example.org/frame.jpg")
+        self.assertEqual(request["input"]["dynamic_range"], "hdr")
+        self.assertEqual(request["input"]["aspect_ratio"], "16:9")
+        self.assertEqual(request["input"]["prompt"], "Start at @first_frame")
+        self.assertEqual(self.kie.upload.await_args.kwargs["content_type"], "image/jpeg")
+        with self.assertRaisesRegex(ServiceError, "adaptive"):
+            request_for("seedance25", {"first_frame_url": "https://example.org/a.png", "aspect_ratio": "9:16"}, [])
+        self.assertEqual(request_for("seedance25", {"first_frame_url": "https://example.org/a.png"}, [])["input"]["aspect_ratio"],
+                         "adaptive")
+
+    async def test_studio_montage_edits_uploaded_photo_video_and_audio(self):
+        if not which("ffmpeg") or not which("ffprobe"):
+            self.skipTest("Установите FFmpeg для проверки сборки.")
+        self.pipeline.font = font_path("")
+        await ffmpeg(self.root, "-f", "lavfi", "-i", "color=c=red:s=360x200:d=2:r=30",
+                     "-c:v", "libx264", "clip.mp4")
+        Image.new("RGB", (380, 240), "#2244ee").save(self.root / "photo.jpg")
+        await ffmpeg(self.root, "-f", "lavfi", "-i", "sine=frequency=600:duration=2", "track.wav")
+        sources = {"video": "clip.mp4", "photo": "photo.jpg", "audio": "track.wav"}
+        self.telegram.file = AsyncMock(side_effect=lambda identifier, path: shutil.copyfile(self.root / sources[identifier], path))
+        await self.studio_update(1, text="/montage Сначала фото, затем видео, добавь музыку и титр.")
+        await self.studio_update(2, video={"file_id": "video"})
+        await self.studio_update(3, photo=[{"file_id": "photo"}])
+        await self.studio_update(4, audio={"file_id": "audio", "mime_type": "audio/wav"})
+        await self.studio_update(5, text="/render")
+        [job] = self.store.recent(11, 22)
+        style = {"speed": 1, "fit": "contain", "volume": 0, "grade": "none", "transition": "cut"}
+        self.codex.montage = AsyncMock(return_value={
+            "aspect": "1:1", "note": "Собрано из предоставленных файлов",
+            "clips": [{**style, "source": 2, "start": 0, "end": 0.6},
+                      {**style, "source": 1, "start": 0.4, "end": 1.6, "speed": 1.5, "transition": "fade"}],
+            "tracks": [{"source": 3, "start": 0.2, "end": 1.6, "at": 0, "volume": 0.45, "fade": 0.15}],
+            "cards": [{"text": "Русский титр", "start": 0.1, "end": 0.5, "position": "top"}],
+        })
+        await self.step(job["id"], "montage")
+        self.kie.submit.assert_not_awaited()
+        result = self.store.get(job["id"])
+        self.assertEqual(result["stage"], "done")
+        self.assertEqual(len(self.codex.montage.await_args.args[1]), 2)
+        public = self.root / "results" / job["id"]
+        info = await probe(public, "video.mp4")
+        self.assertAlmostEqual(float(info["format"]["duration"]), 1.4, delta=0.1)
+        self.assertTrue(any(stream["codec_type"] == "audio" for stream in info["streams"]))
+        stream = next(stream for stream in info["streams"] if stream["codec_type"] == "video")
+        self.assertEqual((stream["width"], stream["height"]), (1080, 1080))
+        self.assertIn("Русский титр", (public / "index.html").read_text())
 
     async def test_missing_video_duration_has_actionable_error(self):
         for duration in (None, "N/A", "NaN"):

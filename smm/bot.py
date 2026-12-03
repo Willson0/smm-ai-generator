@@ -1,8 +1,11 @@
 import asyncio
+import json
 import logging
 import re
 import time
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 from .kie_repair import known_repair
@@ -11,6 +14,10 @@ from .models import MODELS, duration
 from .providers import ProviderRejected, ServiceError, https_url
 from .storage import WAITING
 from .story import DEFAULT_SCENES, TRANSITIONS
+from .studio import (
+    CATALOG, DEFAULT_STUDIO_MODEL, MAX_MATERIALS, MAX_SETTINGS_BYTES, STUDIO_MODES, parameter_lines,
+    public_parameters, quick_references, request_for, settings_json, telegram_material, text_settings,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -24,12 +31,17 @@ STAGES = {
     "submitting": "Запуск в Kie AI", "poll": "Генерация в Kie AI", "finish": "Монтаж и публикация",
     "check_story": "Проверка сгенерированных сцен", "story_voice": "Озвучка по сценам",
     "repair": "Исправление запроса Kie AI", "revise": "План правок", "collect": "Сохранение сцены", "assemble": "Сборка сцен",
+    "media_confirm": "Проверка настроек", "media_submit": "Подготовка запроса Kie AI",
+    "media_poll": "Генерация в Kie AI", "media_collect": "Сохранение файлов", "montage": "Монтаж по промпту",
     "done": "Готово", "failed": "Ошибка", "cancelled": "Отменено",
 }
 COMMANDS = {
     "start": "Открыть главное меню", "new": "Выбрать режим для нового ролика",
     "auto": "Запустить автоматический режим", "guided": "Запустить режим по шагам",
     "story": "Создать историю из нескольких сцен", "edit": "Исправить готовый ролик",
+    "audio": "Сгенерировать аудио отдельно", "video": "Сгенерировать видео отдельно",
+    "montage": "Смонтировать загруженные материалы", "params": "Показать настройки генерации",
+    "render": "Собрать и запустить задание", "cancel": "Закрыть текущий черновик",
     "jobs": "Последние задания", "schedule": "Настроить автозапуск",
     "credits": "Баланс Kie AI", "limits": "Пятичасовой лимит Codex", "id": "Показать ID Telegram",
 }
@@ -49,7 +61,7 @@ def resume_stage(data):
     if data.get("retry_stage"):
         return data["retry_stage"]
     if data.get("task_id"):
-        return "poll"
+        return "media_poll" if data.get("studio_model") else "poll"
     if known_repair(data.get("request") or {}, data.get("error") or ""):
         return "generate"
     return None
@@ -129,13 +141,26 @@ class Bot:
                 await self.telegram.send(chat, "Доступ открывается по ID пользователя. Узнайте его командой /id.", thread=thread)
             return
         key = f"{chat}:{sender}:{thread or 0}"
+        studio_key = f"studio:{key}"
         if command in {"/start", "/new"}:
             await self.menu(chat, thread)
+        elif command in {"/audio", "/video", "/montage"}:
+            await self.open_studio(chat, thread, studio_key, command[1:], arg)
+        elif command == "/params":
+            await self.studio_parameters(chat, thread, self.store.setting(studio_key))
+        elif command == "/render":
+            await self.queue_studio(chat, sender, thread, studio_key, update["update_id"])
+        elif command == "/cancel":
+            self.store.put(studio_key, None)
+            self.store.put(f"edit:{key}", None)
+            await self.telegram.send(chat, "Черновик закрыт.", thread=thread)
         elif command in {"/auto", "/guided"}:
+            self.store.put(studio_key, None)
             mode = command[1:]
             self.store.put(f"mode:{key}", mode)
             await self.enqueue(chat, sender, mode, self.text_brief(arg, thread), update["update_id"])
         elif command == "/story":
+            self.store.put(studio_key, None)
             count, _, subject = arg.strip().partition(" ")
             maximum = getattr(self.config, "max_scenes", DEFAULT_SCENES)
             brief = self.text_brief(arg, thread)
@@ -148,6 +173,7 @@ class Bot:
                 brief["requested_scenes"] = int(count)
             await self.enqueue(chat, sender, "auto", brief, update["update_id"])
         elif command == "/edit":
+            self.store.put(studio_key, None)
             prefix, _, instruction = arg.strip().partition(" ")
             await self.request_edit(chat, sender, thread, key, prefix, instruction, update["update_id"])
         elif command == "/jobs":
@@ -165,6 +191,9 @@ class Bot:
         elif command:
             await self.menu(chat, thread)
         else:
+            if studio := self.store.setting(studio_key):
+                await self.studio_message(chat, thread, studio_key, studio, message, update["update_id"])
+                return
             pending = self.store.setting(f"edit:{key}")
             if pending and text:
                 await self.request_edit(chat, sender, thread, key, pending, text, update["update_id"])
@@ -234,12 +263,136 @@ class Bot:
 
     async def menu(self, chat, thread):
         await self.telegram.send(
-            chat, "Как подготовить следующий ролик?\n\n"
+            chat, "Что подготовить?\n\n"
             "⚡ Авто — от поиска тренда до готового MP4.\n"
             "🎛 По шагам — выберите идею, промпт, модель и монтаж.\n\n"
             "Пришлите идею, ссылку на тренд, видео или фото. Можно начать с поиска без исходников.",
-            self.mode_rows("mode"), thread,
+            [*self.mode_rows("mode"), [button(label, f"studio:{kind}") for kind, label in STUDIO_MODES.items()]], thread,
         )
+
+    async def open_studio(self, chat, thread, key, kind, value="", *, model=None):
+        previous = self.store.setting(key) or {}
+        draft = (previous.copy() if model and previous.get("kind") == kind
+                 else {"kind": kind, "materials": [], "text": ""})
+        if kind == "montage":
+            draft["text"] = value[:5000]
+            self.store.put(key, draft)
+            await self.telegram.send(chat, "Пришлите видео, фото, музыку или озвучку и опишите монтаж. "
+                                     "Можно загрузить альбом или несколько отдельных файлов. "
+                                     "Когда материалы и промпт готовы, нажмите «Смонтировать» или отправьте /render.",
+                                     [[button("Смонтировать", "studio:render")]], thread)
+            return
+        first, _, rest = value.partition(" ")
+        if first in CATALOG and CATALOG[first]["kind"] == kind:
+            model, value = first, rest
+        selected = model or DEFAULT_STUDIO_MODEL[kind]
+        if draft.get("model") != selected:
+            draft.pop("input", None)
+        draft["model"] = selected
+        if value:
+            draft["text"] = value[:12000]
+        self.store.put(key, draft)
+        options = [button(("✓ " if item == selected else "") + info["name"], f"studio:model:{item}")
+                   for item, info in CATALOG.items() if info["kind"] == kind]
+        if not value and not model:
+            rows = [options[index:index + 2] for index in range(0, len(options), 2)]
+        else:
+            rows = [[button("Выбрать модель", f"studio:models:{kind}")]]
+        await self.telegram.send(chat, f"{STUDIO_MODES[kind]} · {CATALOG[selected]['name']}\n\n"
+                                 "Пришлите текст и файлы, затем нажмите «Проверить и запустить». "
+                                 "Для точного управления пришлите JSON сообщением или файлом .json.",
+                                 [*rows, [button("Параметры", "studio:params"), button("Проверить и запустить", "studio:render")]], thread)
+
+    async def studio_parameters(self, chat, thread, draft):
+        if not draft or not draft.get("model"):
+            await self.telegram.send(chat, "Сначала откройте /audio или /video и выберите модель.", thread=thread)
+            return
+        name = draft["model"]
+        model = CATALOG[name]
+        lines = list(parameter_lines(model["schema"]))
+        sample = draft.get("input") or text_settings(name, draft["text"][:150] or "Пример текста")
+        for offset in range(0, len(lines), 16):
+            await self.telegram.send(chat, f'{model["name"]} · параметры\n' + "\n".join(lines[offset:offset + 16]), thread=thread)
+        message = ("Пришлите объект JSON. Укажите @file1, @file2 и т. д. в полях для загруженных референсов. "
+                   "Используйте точные типы из документации. Текущий набросок:\n"
+                   + json.dumps(sample, ensure_ascii=False, indent=2)[:2500] + f'\n\n{model["docs"]}')
+        await self.telegram.send(chat, message, thread=thread)
+
+    async def studio_message(self, chat, thread, key, draft, message, update_id):
+        document = message.get("document") or {}
+        text = (message.get("text") or message.get("caption") or "").strip()
+        try:
+            settings = None
+            if draft["kind"] != "montage" and (document.get("file_name") or "").lower().endswith(".json"):
+                if (document.get("file_size") or 0) > MAX_SETTINGS_BYTES:
+                    raise ServiceError("Файл параметров должен быть меньше 128 КБ.")
+                with TemporaryDirectory(prefix="smm-settings-") as directory:
+                    path = Path(directory) / "settings.json"
+                    await self.telegram.file(document["file_id"], path)
+                    if path.stat().st_size > MAX_SETTINGS_BYTES:
+                        raise ServiceError("Файл параметров должен быть меньше 128 КБ.")
+                    try:
+                        settings = settings_json(path.read_text(encoding="utf-8-sig"))
+                    except UnicodeError:
+                        raise ServiceError("Сохраните файл параметров в кодировке UTF-8.") from None
+                material = None
+            else:
+                material = telegram_material(message)
+                if draft["kind"] != "montage" and text.startswith(("{", "```")):
+                    if text.startswith("```") and text.endswith("```"):
+                        text = text.partition("\n")[2][:-3].strip()
+                    settings = settings_json(text)
+            if material:
+                maximum = 20 if self.config.telegram_base == "https://api.telegram.org" else 100
+                if (material["size"] or 0) > maximum * 1024 * 1024:
+                    raise ServiceError(f"Файл превышает лимит {maximum} МБ.")
+                if draft["kind"] == "montage" and material["kind"] == "midi":
+                    raise ServiceError("Для монтажа пришлите аудиофайл вместо MIDI.")
+                if len(draft["materials"]) >= MAX_MATERIALS:
+                    raise ServiceError(f"В одном задании доступно до {MAX_MATERIALS} файлов.")
+                draft["materials"].append(material)
+            if settings is not None:
+                draft["input"] = settings
+            elif text:
+                draft["text"] = text[:12000] if draft["kind"] != "montage" else text[:5000]
+                draft.pop("input", None)
+            if not (material or text or settings is not None):
+                return
+            with self.store.transaction():
+                self.store.set(key, draft)
+                self.store.set("offset", update_id + 1)
+            name = f"Материал @file{len(draft['materials'])} · {material['name']}" if material else (
+                "Параметры сохранены." if settings is not None else "Промпт сохранён.")
+            label = "Смонтировать" if draft["kind"] == "montage" else "Проверить и запустить"
+            await self.telegram.send(chat, name, [[button(label, "studio:render")]], thread)
+        except ServiceError as error:
+            await self.telegram.send(chat, str(error), thread=thread)
+
+    async def queue_studio(self, chat, owner, thread, key, update_id):
+        draft = self.store.setting(key)
+        try:
+            if not draft:
+                raise ServiceError("Откройте /audio, /video или /montage, чтобы создать черновик.")
+            kind = draft["kind"]
+            brief = {"text": draft["text"], "materials": draft["materials"], "thread": thread}
+            if kind == "montage":
+                if not draft["text"] or not any(item["kind"] in {"video", "image"} for item in draft["materials"]):
+                    raise ServiceError("Для монтажа нужны промпт и хотя бы одно видео или фото.")
+            else:
+                model = draft["model"]
+                inputs = draft.get("input")
+                if inputs is None:
+                    if not draft["text"]:
+                        raise ServiceError("Пришлите промпт, текст для озвучки или JSON с параметрами.")
+                    inputs = quick_references(model, text_settings(model, draft["text"]), draft["materials"])
+                request_for(model, inputs, draft["materials"])
+                brief.update(studio_model=model, studio_inputs=inputs)
+            with self.store.transaction():
+                job = self.store.insert(chat, owner, kind, brief, update_id)
+                self.store.set(key, None)
+            await self.show(job)
+        except ServiceError as error:
+            await self.telegram.send(chat, str(error), thread=thread)
 
     async def request_edit(self, chat, owner, thread, key, prefix, instruction, update_id):
         if not re.fullmatch(r"[0-9a-f]{8,32}", prefix):
@@ -247,7 +400,7 @@ class Bot:
                                     "или отправьте /edit ID что изменить.", thread=thread)
             return
         parent = self.store.completed(prefix, chat, owner, thread)
-        if not parent:
+        if not parent or parent["mode"] in STUDIO_MODES:
             await self.telegram.send(chat, "Готовый ролик с этим ID здесь не найден.", thread=thread)
             return
         if not instruction.strip():
@@ -283,10 +436,28 @@ class Bot:
         chat = message["chat"]["id"]
         thread = message.get("message_thread_id") if message.get("is_topic_message") else None
         values = query.get("data", "").split(":")
+        if values[0] == "studio":
+            await self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
+            key = f"studio:{chat}:{sender}:{thread or 0}"
+            action = values[1] if len(values) > 1 else ""
+            if action in STUDIO_MODES:
+                await self.open_studio(chat, thread, key, action)
+            elif action == "model" and len(values) == 3 and values[2] in CATALOG:
+                await self.open_studio(chat, thread, key, CATALOG[values[2]]["kind"], model=values[2])
+            elif action == "models" and len(values) == 3 and values[2] in DEFAULT_STUDIO_MODEL:
+                rows = [[button(info["name"], f"studio:model:{name}")] for name, info in CATALOG.items()
+                        if info["kind"] == values[2]]
+                await self.telegram.send(chat, "Выберите модель.", rows, thread)
+            elif action == "params":
+                await self.studio_parameters(chat, thread, self.store.setting(key))
+            elif action == "render":
+                await self.queue_studio(chat, sender, thread, key, update_id)
+            return
         if len(values) == 2 and values[0] in {"mode", "draft", "blank"} and values[1] in MODES:
             await self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
             action, mode = values
             key = f"{chat}:{sender}:{thread or 0}"
+            self.store.put(f"studio:{key}", None)
             self.store.put(f"mode:{key}", mode)
             if action == "draft":
                 with self.store.transaction():
@@ -305,7 +476,7 @@ class Bot:
             return
         if len(values) == 4 and values[0] == "job" and ID_PATTERN.fullmatch(values[1]):
             job = self.store.get(values[1])
-            if job and job["chat"] == chat and job["owner"] == sender:
+            if job and job["chat"] == chat and job["owner"] == sender and job["data"].get("thread") == thread:
                 if values[3] == "limits" and job["stage"] == "done":
                     await self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
                     await self.send_limits(chat, thread)
@@ -314,6 +485,9 @@ class Bot:
                     await self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
                     key = f"{chat}:{sender}:{thread or 0}"
                     await self.request_edit(chat, sender, thread, key, job["id"], "", update_id)
+                    return
+                if values[3] == "settings" and job["data"].get("studio_model"):
+                    await self.restore_studio(query["id"], job, thread, update_id)
                     return
                 reply = self.select(job, values[2], values[3])
                 await self.telegram.call("answerCallbackQuery", callback_query_id=query["id"], text=reply)
@@ -328,12 +502,32 @@ class Bot:
                 return
         await self.telegram.call("answerCallbackQuery", callback_query_id=query["id"], text="Кнопка недоступна.")
 
+    async def restore_studio(self, query_id, job, thread, update_id):
+        data, stage = job["data"], job["stage"]
+        if stage != "media_confirm" and not (stage == "failed" and data.get("can_resume") is False):
+            await self.telegram.call("answerCallbackQuery", callback_query_id=query_id, text="Задание уже запущено.")
+            return
+        key = f'studio:{job["chat"]}:{job["owner"]}:{thread or 0}'
+        if self.store.setting(key):
+            await self.telegram.call("answerCallbackQuery", callback_query_id=query_id,
+                                     text="Сначала запустите или закройте текущий черновик.")
+            return
+        draft = {"kind": job["mode"], "model": data["studio_model"], "input": data["studio_inputs"],
+                 "text": data["text"], "materials": data["materials"]}
+        with self.store.transaction():
+            if stage == "media_confirm":
+                self.store.update_job(job, "cancelled")
+            self.store.set(key, draft)
+            self.store.set("offset", update_id + 1)
+        await self.telegram.call("answerCallbackQuery", callback_query_id=query_id)
+        await self.studio_parameters(job["chat"], thread, draft)
+
     def select(self, job, expected, value):
         stage, data = job["stage"], job["data"]
         if value == "open":
             return "Текущий статус"
         if value == "cancel":
-            if stage in WAITING or stage in {"research", "prompts", "revise", "generate", "repair"}:
+            if stage in WAITING or stage in {"research", "prompts", "revise", "generate", "repair", "media_submit", "montage"}:
                 self.store.move(job, "cancelled", notify=True)
                 return "Выбор сохранён"
             return "Отмена доступна до отправки задания в Kie."
@@ -347,6 +541,9 @@ class Bot:
                 return "Выбор сохранён"
         if stage == "confirm" and value == "run":
             self.store.move(job, "generate")
+            return "Выбор сохранён"
+        if stage == "media_confirm" and value == "run":
+            self.store.move(job, "media_submit", notify=True)
             return "Выбор сохранён"
         if value.isascii() and value.isdigit() and len(value) == 1:
             index = int(value)
@@ -387,8 +584,9 @@ class Bot:
         rows = []
         for job in jobs:
             idea = job["data"].get("idea", {})
-            rows.append([button(f'{STAGES[job["stage"]]} · {idea.get("title", job["id"][:8])}'[:62], choice(job, "open"))])
-        await self.telegram.send(chat, "Последние ролики", rows, thread)
+            label = idea.get("title") or STUDIO_MODES.get(job["mode"], job["id"][:8])
+            rows.append([button(f'{STAGES[job["stage"]]} · {label}'[:62], choice(job, "open"))])
+        await self.telegram.send(chat, "Последние задания", rows, thread)
 
     async def schedule(self, chat, owner, thread, key, arg):
         schedules = self.store.setting("schedules", {})
@@ -437,6 +635,9 @@ class Bot:
             self.store.notified(job)
 
     async def show(self, job):
+        if job["mode"] in STUDIO_MODES:
+            await self.show_studio(job)
+            return
         stage, data = job["stage"], job["data"]
         title = f'{STAGES[stage]} · {job["id"][:8]}'
         values = []
@@ -514,3 +715,33 @@ class Bot:
         if stage in WAITING or stage in {"research", "prompts", "revise", "generate", "repair"}:
             rows.append([button("Отменить", choice(job, "cancel"))])
         await self.telegram.send(job["chat"], "\n\n".join([title, *values]), rows, data.get("thread"))
+
+    async def show_studio(self, job):
+        stage, data = job["stage"], job["data"]
+        lines = [f'{STAGES[stage]} · {job["id"][:8]}']
+        if model := data.get("studio_model"):
+            lines.append(CATALOG[model]["name"])
+        rows = []
+        if stage == "media_confirm":
+            params = json.dumps(public_parameters(data["studio_inputs"]), ensure_ascii=False, indent=2)
+            lines.extend([params[:3050], "Отправка создаст платное задание Kie AI."])
+            rows.append([button("Подтвердить генерацию", choice(job, "run"))])
+            rows.append([button("Изменить параметры", choice(job, "settings"))])
+        elif stage == "media_poll":
+            lines.append(f'Задача Kie AI · {data["task_id"]}')
+        elif stage == "montage":
+            lines.append(f'Материалов — {len(data["materials"])}. Codex готовит монтаж.')
+        elif stage == "done":
+            url = f'{self.config.public_url}/r/{job["id"]}/'
+            lines.extend((f'Файлов — {len(data["artifacts"])}', url))
+            if self.config.public_url.startswith("https://"):
+                rows.append([{"text": "Открыть и скачать", "url": url}])
+        elif stage == "failed":
+            lines.append(data.get("error", "Проверьте /jobs."))
+            if resume_stage(data):
+                rows.append([button("Продолжить обработку", choice(job, "resume"))])
+            if data.get("studio_model") and data.get("can_resume") is False:
+                rows.append([button("Изменить параметры и создать заново", choice(job, "settings"))])
+        if stage in {"media_confirm", "media_submit", "montage"}:
+            rows.append([button("Отменить", choice(job, "cancel"))])
+        await self.telegram.send(job["chat"], "\n\n".join(lines), rows, data.get("thread"))

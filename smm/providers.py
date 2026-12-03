@@ -127,12 +127,12 @@ class Kie:
     async def credits(self):
         return int(await self.request("GET", f"{self.BASE}/chat/credit"))
 
-    async def upload(self, path, job_id):
+    async def upload(self, path, job_id, *, content_type=None):
         data = aiohttp.FormData()
         data.add_field("uploadPath", "smm-references")
         data.add_field("fileName", f"{job_id}{path.suffix}")
         with path.open("rb") as stream:
-            media_type = "video/mp4" if path.suffix == ".mp4" else "image/jpeg"
+            media_type = content_type or ("video/mp4" if path.suffix == ".mp4" else "image/jpeg")
             data.add_field("file", stream, filename=path.name, content_type=media_type)
             result = await self.request("POST", self.UPLOAD, data=data)
         url = https_url(result.get("downloadUrl"))

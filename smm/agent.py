@@ -53,6 +53,12 @@ VOICE_PLANS = obj(tracks=array(obj(
     scene=INTEGER, segments=array(obj(text=TEXT, voice=TEXT)), stability=NUMBER, similarity_boost=NUMBER,
     **dict.fromkeys(VOICE_EFFECTS, TEXT), **dict.fromkeys(EFFECT_RANGES, {"type": ["number", "null"]}),
 )))
+MONTAGE = obj(
+    aspect=TEXT, note=TEXT, cards=array(CARD),
+    clips=array(obj(source=INTEGER, start=NUMBER, end=NUMBER, speed=NUMBER, fit=TEXT,
+                    volume=NUMBER, grade=TEXT, transition=TEXT)),
+    tracks=array(obj(source=INTEGER, start=NUMBER, end=NUMBER, at=NUMBER, volume=NUMBER, fade=NUMBER)),
+)
 
 
 def text(value, limit):
@@ -338,6 +344,25 @@ class Codex:
             "Проверь, не выдаёт ли overlay финал и соответствует ли payoff последним кадрам. При необходимости "
             "замени безопасной фразой или верни пустую строку. В notes объясни видимые несостыковки по-русски.",
             brief, FOOTAGE_REVIEW, images,
+        )
+
+    async def montage(self, brief, images):
+        return await self.ask(
+            "Смонтируй ролик из предоставленных материалов по задаче пользователя. "
+            "Превью каждого файла привязано по image; кадры слева направо соответствуют sample_times в секундах. "
+            "Учитывай видимое действие, композицию и порядок кадров, не выдумывай содержание непроверенного звука. "
+            "Каждый clips — отрезок исходного видео с таймкодами start/end в секундах или фото (start=0, end — длительность). "
+            "source — ID материала. Можно менять порядок, вырезать паузы и повторять фрагменты. "
+            "speed от 0.5 до 2, volume от 0 до 2 (0 — без исходного звука). fit — fill (кроп) или contain (кадр целиком). "
+            "grade — none, warm, cool, mono, vivid. transition — cut или fade через затемнение. aspect — 9:16, 16:9, 1:1, 4:5. "
+            "В tracks добавь только предоставленную музыку, озвучку или звук из файла: start/end — отрезок источника, "
+            "at — время на итоговой шкале, volume от 0 до 2, fade от 0 до 3 секунд с обоих концов. "
+            "Музыку под голосом держи тише. Если пользователь просит титры или даёт расшифровку, используй cards "
+            "с таймкодами итогового ролика и position top/center/bottom. Не выдумывай расшифровку. "
+            "Если исходники не позволяют выполнить часть запроса, укажи это в note. "
+            "Верни до 24 клипов, 8 дорожек и 24 титров, итог не дольше 180 секунд. "
+            "Располагай текст в пределах итоговой длительности, учитывая скорость каждого отрезка.",
+            brief, MONTAGE, images,
         )
 
     async def plan_voice(self, brief):

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }}</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101418; color: #eef4f7; }
+    body { margin: 0; }
+    main { max-width: 860px; padding: 40px clamp(16px, 5vw, 48px) 60px; margin: auto; }
+    h1 { font-size: clamp(29px, 6vw, 52px); margin: 0 0 10px; }
+    h2 { font-size: 19px; margin-top: 0; }
+    p, li { line-height: 1.55; }
+    .meta { color: #a9bac6; overflow-wrap: anywhere; }
+    .files { display: grid; gap: 14px; margin: 24px 0; }
+    article, details { background: #192129; border: 1px solid #293943; border-radius: 14px; padding: 16px; }
+    video, img { display: block; width: 100%; max-height: 72vh; object-fit: contain; background: #0c1114; border-radius: 8px; }
+    audio { display: block; width: 100%; }
+    a { color: #a7f3d9; }
+    .download { display: inline-block; margin: 14px 0 0; }
+    details { margin-top: 12px; }
+    summary { cursor: pointer; font-weight: 650; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>{{ title }}</h1>
+  <p class="meta">{{ model }}{% if plan %} · {{ plan.aspect }} · {{ plan.duration }} с{% endif %}{% if task_id %} · задача Kie {{ task_id }}{% endif %}</p>
+  {% if plan and plan.note %}<p>{{ plan.note }}</p>{% endif %}
+  <section class="files" aria-label="Готовые файлы">
+    {% for item in artifacts %}
+    <article>
+      {% if item.kind == 'video' %}<video src="{{ item.filename }}" controls playsinline preload="metadata"></video>
+      {% elif item.kind == 'audio' %}<audio src="{{ item.filename }}" controls preload="metadata"></audio>
+      {% else %}<img src="{{ item.filename }}" alt="Кадр из генерации">{% endif %}
+      <a class="download" href="{{ item.filename }}?download=1">Скачать {{ item.filename }}</a>
+      <span class="meta"> · {{ "%.1f"|format(item.bytes / 1048576) }} МБ</span>
+    </article>
+    {% endfor %}
+  </section>
+  {% if prompt %}<details><summary>Промпт</summary><pre>{{ prompt }}</pre></details>{% endif %}
+  {% if materials %}<details><summary>Материалы</summary><ol>{% for file in materials %}<li>{{ file.name }}</li>{% endfor %}</ol></details>{% endif %}
+  <details><summary>{{ 'Монтажный план' if plan else 'Параметры запроса' }}</summary><pre>{{ settings }}</pre></details>
+</main>
+</body>
+</html>

@@ -10,14 +10,17 @@ from .kie_repair import (
 )
 from .media import assemble_story, edit_video, extract_story_frame, prepare_reference, probe, review_strip, silent, social_media
 from .models import MODELS, compatible, duration, payload
+from .montage import inspect, inventory, render_montage, validate_plan
 from .providers import ProviderRejected, ServiceError, download
-from .report import render
+from .report import render, render_studio
 from .story import DEFAULT_SCENES, archive, available_transitions, choose_model, narration_path, shot_for_agent, shot_path
+from .studio import artifact_format, request_for, result_urls, uploaded_slots
 from .voice import voice_payload
 
 
 LOG = logging.getLogger(__name__)
-RETRY_STAGES = {"revise", "generate", "collect", "assemble", "check_story", "story_voice", "finish"}
+RETRY_STAGES = {"revise", "generate", "collect", "assemble", "check_story", "story_voice", "finish",
+                "media_submit", "media_poll", "media_collect", "montage"}
 
 
 class Pipeline:
@@ -64,6 +67,120 @@ class Pipeline:
         path = self.config.data / "work" / job["id"]
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
         return path
+
+    async def studio_material(self, job, slot):
+        material = job["data"]["materials"][slot - 1]
+        path = self.workspace(job) / f'material-{slot:02d}{material["suffix"]}'
+        if not path.is_file():
+            temporary = path.with_suffix(".pending")
+            try:
+                await self.telegram.file(material["id"], temporary)
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return path
+
+    async def media_submit(self, job):
+        data = job["data"]
+        if await self.kie.credits() < self.config.kie_min_credits:
+            raise ServiceError("Недостаточно кредитов в Kie AI.")
+        uploads = {}
+        for slot in uploaded_slots(data["studio_inputs"]):
+            path = await self.studio_material(job, slot)
+            uploads[str(slot)] = await self.kie.upload(path, f'{job["id"]}-{slot}',
+                                                      content_type=data["materials"][slot - 1]["mime"])
+        request = request_for(data["studio_model"], data["studio_inputs"], data["materials"], uploads)
+        if not self.storage.move(job, "submitting", request=request, retry_stage=None):
+            return
+        submitting = self.storage.get(job["id"])
+        try:
+            task_id = await self.kie.submit(request)
+        except ProviderRejected as error:
+            retries = data.get("submit_retries", 0)
+            if error.code == 429 and retries < 3:
+                self.storage.move(submitting, "media_submit", delay=30 * (retries + 1), submit_retries=retries + 1)
+            elif error.code in {400, 401, 402, 403, 404, 422, 429}:
+                self.storage.move(submitting, "failed", can_resume=False, notify=True,
+                                  error=redact_provider_error(str(error)))
+            else:
+                self.uncertain_submission(submitting)
+        except ServiceError:
+            self.uncertain_submission(submitting)
+        else:
+            self.storage.move(submitting, "media_poll", delay=8, task_id=task_id, notify=True,
+                              deadline=time.time() + self.config.kie_timeout_minutes * 60)
+
+    async def media_poll(self, job):
+        data = job["data"]
+        if time.time() >= data["deadline"]:
+            raise ServiceError("Истекло время ожидания. Можно продолжить проверку этой же задачи Kie.")
+        try:
+            record = await self.kie.record(data["task_id"])
+        except ServiceError:
+            self.storage.move(job, "media_poll", delay=25)
+            return
+        if isinstance(record, dict):
+            state = str(record.get("state") or record.get("status") or "").lower()
+            if state == "success":
+                assets = result_urls(record, data["studio_model"])
+                self.storage.move(job, "media_collect", asset_urls=assets)
+                return
+            if state in {"fail", "failed", "create_task_failed", "generate_audio_failed", "sensitive_word_error"}:
+                reason = redact_provider_error(str(record.get("failMsg") or record.get("errorMessage") or "")[:350])
+                self.storage.move(job, "failed", notify=True, can_resume=False, error=f"Kie завершил задачу с ошибкой. {reason}")
+                return
+        self.storage.move(job, "media_poll", delay=12)
+
+    async def media_collect(self, job):
+        workspace = self.workspace(job)
+        data = job["data"]
+        destination = self.config.data / "results" / job["id"]
+        destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+        artifacts = []
+        total_size = 0
+        for index, url in enumerate(data["asset_urls"], 1):
+            path = workspace / f"received-{index:02d}.raw"
+            if not path.is_file():
+                await download(self.session, url, path, min(500, 750 - total_size) * 2**20)
+            total_size += (path.stat().st_size + 2**20 - 1) // 2**20
+            info = await inspect(workspace, path, result=True)
+            kind, extension = artifact_format(info, data["studio_inputs"].get("output_format"))
+            name = f"asset-{index:02d}.{extension}"
+            await asyncio.to_thread(archive, path, destination / name)
+            artifacts.append({"kind": kind, "filename": name, "bytes": path.stat().st_size})
+        if not any(item["kind"] == job["mode"] for item in artifacts):
+            raise ServiceError("В ответе Kie отсутствует файл нужного типа.")
+        await self.publish_studio(job, destination, artifacts)
+
+    async def montage(self, job):
+        data = job["data"]
+        workspace = self.workspace(job)
+        paths = [await self.studio_material(job, slot) for slot in range(1, len(data["materials"]) + 1)]
+        entries, images = await inventory(workspace, data["materials"], paths)
+        plan = data.get("montage_plan")
+        if not plan:
+            brief = {"request": data["text"], "materials": entries}
+            proposed = await self.codex.montage(brief, images)
+            try:
+                plan = validate_plan(proposed, entries)
+            except ServiceError as error:
+                corrected = await self.codex.montage(
+                    {**brief, "previous_plan": proposed, "validation_error": str(error)}, images,
+                )
+                plan = validate_plan(corrected, entries)
+            if not self.storage.move(job, "montage", montage_plan=plan):
+                return
+            job = self.storage.get(job["id"])
+        destination = self.config.data / "results" / job["id"]
+        destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+        await render_montage(workspace, destination, entries, paths, plan, self.font)
+        video = destination / "video.mp4"
+        await self.publish_studio(job, destination, [{"kind": "video", "filename": video.name, "bytes": video.stat().st_size}])
+
+    async def publish_studio(self, job, destination, artifacts):
+        render_studio(job, destination, artifacts)
+        self.storage.move(job, "done", notify=True, artifacts=artifacts)
+        await asyncio.to_thread(shutil.rmtree, self.workspace(job), True)
 
     async def reference(self, job):
         data = job["data"]

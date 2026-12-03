@@ -1,0 +1,301 @@
+{
+  "eleven4": {
+    "kind": "audio", "name": "ElevenLabs v4", "docs": "https://docs.kie.ai/market/elevenlabs/text-to-speech-v4", "model": "elevenlabs/text-to-speech-v4",
+    "schema": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "text": {"type": "string", "maxLength": 10000},
+        "voice": {"type": "string"},
+        "dialogue": {"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string", "maxLength": 10000}, "voice": {"type": "string"}}, "required": ["text", "voice"]}, "minItems": 1},
+        "stability": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5},
+        "similarity_boost": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.75},
+        "language_code": {"type": "string", "enum": ["af", "am", "ar", "hy", "as", "ast", "az", "be", "bn", "bs", "bg", "my", "yue", "ca", "ceb", "ny", "hr", "cs", "da", "nl", "en", "et", "fil", "fi", "fr", "ff", "gl", "ka", "de", "el", "gu", "ha", "he", "hi", "hu", "is", "id", "ga", "it", "ja", "jv", "kam", "kn", "kk", "ky", "ko", "lo", "lv", "ln", "lt", "lg", "lb", "mk", "ms", "ml", "mt", "zh", "mi", "mr", "mn", "ne", "no", "oc", "or", "ps", "fa", "pl", "pt", "pa", "ro", "ru", "sr", "sn", "sd", "sk", "sl", "so", "ckb", "es", "sw", "sv", "tg", "ta", "te", "th", "tr", "uk", "ur", "uz", "vi", "cy", "wo", "yo", "zu"]},
+        "audio_effects": {"type": "object", "properties": {"filter_preset_id": {"type": "string", "enum": ["old_radio", "robot", "cheap_microphone", "phone", "low_quality_phone", "bright_phone"]}, "background_noise_id": {"type": "string", "enum": ["call_center", "cafe", "city", "keyboard"]}, "environment_id": {"type": "string", "enum": ["small_room", "big_room", "hall", "tunnel", "street", "valley", "forest"]}, "distance": {"type": "number", "minimum": 0, "maximum": 1, "default": 0}, "send_level": {"type": "number", "minimum": 0, "maximum": 1, "default": 1}, "pan": {"type": "number", "minimum": -1, "maximum": 1, "default": 0}}}
+      }
+    }
+  },
+  "eleven4turbo": {
+    "kind": "audio", "name": "ElevenLabs v4 Turbo", "docs": "https://docs.kie.ai/market/elevenlabs/text-to-speech-v4-turbo", "model": "elevenlabs/text-to-speech-v4-turbo",
+    "schema": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "text": {"type": "string", "maxLength": 10000},
+        "voice": {"type": "string"},
+        "dialogue": {"type": "array", "items": {"type": "object", "properties": {"text": {"type": "string", "maxLength": 10000}, "voice": {"type": "string"}}, "required": ["text", "voice"]}, "minItems": 1},
+        "stability": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5},
+        "similarity_boost": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.75},
+        "language_code": {"type": "string", "enum": ["af", "am", "ar", "hy", "as", "ast", "az", "be", "bn", "bs", "bg", "my", "yue", "ca", "ceb", "ny", "hr", "cs", "da", "nl", "en", "et", "fil", "fi", "fr", "ff", "gl", "ka", "de", "el", "gu", "ha", "he", "hi", "hu", "is", "id", "ga", "it", "ja", "jv", "kam", "kn", "kk", "ky", "ko", "lo", "lv", "ln", "lt", "lg", "lb", "mk", "ms", "ml", "mt", "zh", "mi", "mr", "mn", "ne", "no", "oc", "or", "ps", "fa", "pl", "pt", "pa", "ro", "ru", "sr", "sn", "sd", "sk", "sl", "so", "ckb", "es", "sw", "sv", "tg", "ta", "te", "th", "tr", "uk", "ur", "uz", "vi", "cy", "wo", "yo", "zu"]},
+        "audio_effects": {"type": "object", "properties": {"filter_preset_id": {"type": "string", "enum": ["old_radio", "robot", "cheap_microphone", "phone", "low_quality_phone", "bright_phone"]}, "background_noise_id": {"type": "string", "enum": ["call_center", "cafe", "city", "keyboard"]}, "environment_id": {"type": "string", "enum": ["small_room", "big_room", "hall", "tunnel", "street", "valley", "forest"]}, "distance": {"type": "number", "minimum": 0, "maximum": 1, "default": 0}, "send_level": {"type": "number", "minimum": 0, "maximum": 1, "default": 1}, "pan": {"type": "number", "minimum": -1, "maximum": 1, "default": 0}}}
+      }
+    }
+  },
+  "eleven3": {
+    "kind": "audio", "name": "ElevenLabs Dialogue v3", "docs": "https://docs.kie.ai/market/elevenlabs/text-to-dialogue-v3", "model": "elevenlabs/text-to-dialogue-v3",
+    "schema": {
+      "type": "object", "required": ["dialogue"], "additionalProperties": false,
+      "properties": {
+        "dialogue": {"type": "array", "items": {"type": "object", "required": ["text", "voice"], "properties": {"text": {"type": "string"}, "voice": {"type": "string", "enum": ["pNInz6obpgDQGcFmaJgB", "Xb7hH8MSUJpSbSDYk0k2", "pqHfZKP75CvOlQylNhV4", "nPczCjzI2devNBz1zQrb", "N2lVS1w4EtoT3dr4eOWO", "IKne3meq5aSn9XLyUdCD", "iP95p4xoKVk53GoZ742B", "onwK4e9ZLuTAKqWW03F9", "cjVigY5qzO86Huf0OWal", "JBFqnCBsd6RMkjVDRZzb", "SOYHLrjzK2X1ezoPC6cr", "cgSgspJ2msm6clMCkdW9", "FGY2WhTYpPnrIDTdsKH5", "TX3LPaxmHKxFdv7VOQHJ", "pFZP5JQG7iQjIQuC4Bku", "XrExE9yKIg1WjnnlVkGX", "SAz9YHcvj6GT2YYXdXww", "CwhRBWXzGAHq8TQ4Fs17", "EXAVITQu4vr4xnSDxMaL", "bIHbv24MWmeRgasZH58o"]}}}},
+        "stability": {"type": "number", "enum": [0, 0.5, 1], "default": 0.5},
+        "language_code": {"type": "string", "enum": ["af", "ar", "hy", "as", "az", "be", "bn", "bs", "bg", "ca", "ceb", "ny", "hr", "cs", "da", "nl", "en", "et", "fil", "fi", "fr", "gl", "ka", "de", "el", "gu", "ha", "he", "hi", "hu", "is", "id", "ga", "it", "ja", "jv", "kn", "kk", "ky", "ko", "lv", "ln", "lt", "lb", "mk", "ms", "ml", "zh", "mr", "ne", "no", "ps", "fa", "pl", "pt", "pa", "ro", "ru", "sr", "sd", "sk", "sl", "so", "es", "sw", "sv", "ta", "te", "th", "tr", "uk", "ur", "vi", "cy"]}
+      }
+    }
+  },
+  "eleven2": {
+    "kind": "audio", "name": "ElevenLabs Multilingual v2", "docs": "https://docs.kie.ai/market/elevenlabs/text-to-speech-multilingual-v2", "model": "elevenlabs/text-to-speech-multilingual-v2",
+    "schema": {
+      "type": "object", "required": ["text", "voice"], "additionalProperties": false,
+      "properties": {
+        "text": {"type": "string", "maxLength": 5000},
+        "voice": {"type": "string", "enum": ["pNInz6obpgDQGcFmaJgB", "Xb7hH8MSUJpSbSDYk0k2", "pqHfZKP75CvOlQylNhV4", "nPczCjzI2devNBz1zQrb", "N2lVS1w4EtoT3dr4eOWO", "IKne3meq5aSn9XLyUdCD", "iP95p4xoKVk53GoZ742B", "onwK4e9ZLuTAKqWW03F9", "cjVigY5qzO86Huf0OWal", "JBFqnCBsd6RMkjVDRZzb", "SOYHLrjzK2X1ezoPC6cr", "cgSgspJ2msm6clMCkdW9", "FGY2WhTYpPnrIDTdsKH5", "TX3LPaxmHKxFdv7VOQHJ", "pFZP5JQG7iQjIQuC4Bku", "XrExE9yKIg1WjnnlVkGX", "SAz9YHcvj6GT2YYXdXww", "CwhRBWXzGAHq8TQ4Fs17", "EXAVITQu4vr4xnSDxMaL", "bIHbv24MWmeRgasZH58o"]},
+        "stability": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5},
+        "similarity_boost": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.75},
+        "style": {"type": "number", "minimum": 0, "maximum": 1, "default": 0},
+        "speed": {"type": "number", "minimum": 0.7, "maximum": 1.2, "default": 1},
+        "language_code": {"type": "string", "maxLength": 500}
+      }
+    }
+  },
+  "suno": {
+    "kind": "audio", "name": "Suno", "docs": "https://docs.kie.ai/suno-api/generate-music", "model": "ai-music-api/generate",
+    "schema": {
+      "type": "object", "required": ["custom_mode", "instrumental", "model"], "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string"},
+        "style": {"type": "string"},
+        "title": {"type": "string"},
+        "custom_mode": {"type": "boolean"},
+        "instrumental": {"type": "boolean"},
+        "model": {"type": "string", "enum": ["V4", "V4_5", "V4_5PLUS", "V4_5ALL", "V5", "V5_5", "V6", "V6_MINI", "V6_WILD"]},
+        "negative_tags": {"type": "string"},
+        "vocal_gender": {"type": "string", "enum": ["m", "f"]},
+        "style_weight": {"type": "number", "minimum": 0, "maximum": 1, "multipleOf": 0.01},
+        "weirdness_constraint": {"type": "number", "minimum": 0, "maximum": 1, "multipleOf": 0.01},
+        "audio_weight": {"type": "number", "minimum": 0, "maximum": 1, "multipleOf": 0.01},
+        "persona_id": {"type": "string"},
+        "persona_model": {"type": "string", "enum": ["style_persona", "voice_persona"]},
+        "duration": {"type": "number", "minimum": 10, "maximum": 360},
+        "image_urls": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+        "variety": {"type": "number", "default": 1, "minimum": 0, "maximum": 4, "multipleOf": 1},
+        "lyrics": {"type": "string"},
+        "audio_urls": {"type": "array", "items": {"type": "string"}},
+        "video_urls": {"type": "array", "items": {"type": "string"}, "maxItems": 1},
+        "midi_urls": {"type": "array", "maxItems": 1, "items": {"type": "string"}}
+      }
+    }
+  },
+  "seedaudio": {
+    "kind": "audio", "name": "Seed Audio 1.5", "docs": "https://docs.kie.ai/market/bytedance/seed-audio-1-5-text-to-audio", "model": "bytedance/seed-audio-1-5-text-to-audio",
+    "schema": {
+      "type": "object", "required": ["prompt"], "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 10000},
+        "reference_audio_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 6},
+        "reference_image_url": {"type": "string", "format": "uri"},
+        "output_format": {"type": "string", "enum": ["mp3", "wav"], "default": "mp3"}
+      }
+    }
+  },
+  "seedscore": {
+    "kind": "audio", "name": "Seed Audio 1.5 — звук для видео", "docs": "https://docs.kie.ai/market/bytedance/seed-audio-1-5-video-to-audio", "model": "bytedance/seed-audio-1-5-video-to-audio",
+    "schema": {
+      "type": "object", "required": ["prompt", "video_url"], "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 10000},
+        "video_url": {"type": "string", "format": "uri"},
+        "reference_audio_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 6},
+        "output_format": {"type": "string", "enum": ["mp3", "wav"], "default": "mp3"}
+      }
+    }
+  },
+  "seedance25": {
+    "kind": "video", "name": "Seedance 2.5", "docs": "https://docs.kie.ai/market/bytedance/seedance-2-5", "model": "bytedance/seedance-2-5",
+    "schema": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string", "maxLength": 20480},
+        "first_frame_url": {"type": "string"},
+        "last_frame_url": {"type": "string"},
+        "reference_image_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 30},
+        "reference_video_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 10},
+        "reference_audio_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 10},
+        "omni_reference_task_type": {"type": "string", "enum": ["auto", "reference", "edit", "extend"]},
+        "return_last_frame": {"type": "boolean", "default": false},
+        "generate_audio": {"type": "boolean", "default": true},
+        "resolution": {"type": "string", "enum": ["480p", "720p", "1080p", "4k"], "default": "720p"},
+        "aspect_ratio": {"type": "string", "enum": ["1:1", "4:3", "3:4", "16:9", "9:16", "21:9", "adaptive"], "default": "adaptive"},
+        "duration": {"type": "integer", "default": 5},
+        "output_format": {"type": "string", "enum": ["mp4", "mov"], "default": "mp4"},
+        "web_search": {"type": "boolean"},
+        "draft": {"type": "boolean", "default": false},
+        "nsfw_checker": {"type": "boolean"}
+      }
+    }
+  },
+  "seedance25flash": {
+    "kind": "video", "name": "Seedance 2.5 Flash", "docs": "https://docs.kie.ai/market/bytedance/seedance-2-5-flash", "model": "bytedance/seedance-2-5-flash",
+    "schema": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string", "maxLength": 20480},
+        "first_frame_url": {"type": "string"},
+        "last_frame_url": {"type": "string"},
+        "reference_image_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 10},
+        "reference_video_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 5},
+        "reference_audio_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 5},
+        "omni_reference_task_type": {"type": "string", "enum": ["auto", "reference", "edit", "extend"]},
+        "return_last_frame": {"type": "boolean", "default": false},
+        "generate_audio": {"type": "boolean", "default": true},
+        "resolution": {"type": "string", "enum": ["480p", "720p"], "default": "720p"},
+        "aspect_ratio": {"type": "string", "enum": ["1:1", "4:3", "3:4", "16:9", "9:16", "21:9", "adaptive"], "default": "adaptive"},
+        "duration": {"type": "integer"},
+        "output_format": {"type": "string", "enum": ["mp4", "mov"], "default": "mp4"},
+        "web_search": {"type": "boolean"},
+        "nsfw_checker": {"type": "boolean"}
+      }
+    }
+  },
+  "seedance": {
+    "kind": "video", "name": "Seedance 2.0 Fast", "docs": "https://docs.kie.ai/market/bytedance/seedance-2-fast", "model": "bytedance/seedance-2-fast",
+    "schema": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string", "minLength": 3, "maxLength": 20000},
+        "first_frame_url": {"type": "string"},
+        "last_frame_url": {"type": "string"},
+        "reference_image_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 9},
+        "reference_video_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 3},
+        "reference_audio_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 3},
+        "return_last_frame": {"type": "boolean", "default": false},
+        "generate_audio": {"type": "boolean", "default": true},
+        "resolution": {"type": "string", "enum": ["480p", "720p"], "default": "720p"},
+        "aspect_ratio": {"type": "string", "enum": ["1:1", "4:3", "3:4", "16:9", "9:16", "21:9", "adaptive"], "default": "16:9"},
+        "duration": {"type": "integer", "default": 5},
+        "web_search": {"type": "boolean"},
+        "nsfw_checker": {"type": "boolean"}
+      }
+    }
+  },
+  "kling4": {
+    "kind": "video", "name": "Kling 4.0 Keyframe", "docs": "https://docs.kie.ai/market/kling/v4-keyframe-to-video", "model": "kling-4.0/keyframe-to-video",
+    "schema": {
+      "type": "object", "additionalProperties": false, "required": ["prompt"],
+      "properties": {
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 8000},
+        "duration": {"type": "integer", "minimum": 3, "maximum": 30, "default": 5},
+        "resolution": {"type": "string", "enum": ["720p", "1080p", "4k"], "default": "720p"},
+        "dynamic_range": {"type": "string", "enum": ["sdr", "hdr"], "default": "sdr"},
+        "aspect_ratio": {"type": "string", "enum": ["auto", "16:9", "9:16", "1:1", "21:9", "4:3", "3:4"]},
+        "first_frame_url": {"type": "string", "format": "uri", "pattern": "^https?://"},
+        "keyframe_urls": {"type": "array", "maxItems": 8, "default": [], "items": {"type": "string", "format": "uri", "pattern": "^https?://"}},
+        "last_frame_url": {"type": "string", "format": "uri", "pattern": "^https?://"}
+      }
+    }
+  },
+  "kling4ref": {
+    "kind": "video", "name": "Kling 4.0 Reference", "docs": "https://docs.kie.ai/market/kling/v4-reference-to-video", "model": "kling-4.0/reference-to-video",
+    "schema": {
+      "type": "object", "additionalProperties": false, "required": ["prompt"],
+      "properties": {
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 8000},
+        "duration": {"type": "integer", "minimum": 3, "maximum": 30, "default": 5},
+        "resolution": {"type": "string", "enum": ["720p", "1080p", "4k"], "default": "720p"},
+        "dynamic_range": {"type": "string", "enum": ["sdr", "hdr"], "default": "sdr"},
+        "aspect_ratio": {"type": "string", "enum": ["auto", "16:9", "9:16", "1:1", "21:9", "4:3", "3:4"]},
+        "image_urls": {"type": "array", "maxItems": 10, "default": [], "items": {"type": "string", "format": "uri", "pattern": "^https?://"}},
+        "video_urls": {"type": "array", "maxItems": 5, "default": [], "items": {"type": "string", "format": "uri", "pattern": "^https?://"}},
+        "keep_original_sound": {"type": "boolean", "default": false},
+        "elements": {"type": "array", "maxItems": 7, "default": [], "items": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": {"type": "string", "pattern": "^[一-龥A-Za-z0-9_]{1,20}$"}, "image_urls": {"type": "array", "minItems": 2, "maxItems": 4, "items": {"type": "string", "format": "uri", "pattern": "^https?://"}}, "video_url": {"type": "string", "format": "uri", "pattern": "^https?://"}, "tag": {"type": "string", "enum": ["character", "animal", "prop", "costume", "scene", "effect", "others"]}, "description": {"type": "string", "maxLength": 100}, "voice_url": {"type": "string", "format": "uri", "pattern": "^https?://"}}}},
+        "voices": {"type": "array", "maxItems": 3, "default": [], "items": {"type": "object", "additionalProperties": false, "required": ["name", "audio_url"], "properties": {"name": {"type": "string", "pattern": "^[一-龥A-Za-z0-9_]{1,20}$"}, "audio_url": {"type": "string", "format": "uri", "pattern": "^https?://"}}}}
+      }
+    }
+  },
+  "kling": {
+    "kind": "video", "name": "Kling 3.0", "docs": "https://docs.kie.ai/market/kling/kling-3-0", "model": "kling-3.0/video",
+    "schema": {
+      "type": "object", "required": ["sound", "duration", "mode", "multi_shots"], "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string"},
+        "image_urls": {"type": "array", "items": {"type": "string", "format": "uri"}},
+        "sound": {"type": "boolean"},
+        "duration": {"type": "string", "enum": ["3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"]},
+        "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1"]},
+        "mode": {"type": "string", "enum": ["std", "pro", "4K"]},
+        "multi_shots": {"type": "boolean"},
+        "multi_prompt": {"type": "array", "items": {"type": "object", "properties": {"prompt": {"type": "string", "maxLength": 500}, "duration": {"type": "integer", "minimum": 1, "maximum": 12}}, "required": ["prompt", "duration"]}},
+        "kling_elements": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "element_input_urls": {"type": "array", "items": {"type": "string", "format": "uri"}}, "element_input_audio_urls": {"type": "array", "items": {"type": "string", "format": "uri"}}, "start_time": {"type": "integer"}, "end_time": {"type": "integer"}}, "required": ["name", "description", "element_input_urls"]}, "maxItems": 3}
+      }
+    }
+  },
+  "grok": {
+    "kind": "video", "name": "Grok Imagine Text-to-Video", "docs": "https://docs.kie.ai/market/grok-imagine/text-to-video", "model": "grok-imagine/text-to-video",
+    "schema": {
+      "type": "object", "required": ["prompt"], "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string"},
+        "aspect_ratio": {"type": "string", "enum": ["2:3", "3:2", "1:1", "16:9", "9:16"], "default": "2:3"},
+        "mode": {"type": "string", "enum": ["fun", "normal", "spicy"], "default": "normal"},
+        "duration": {"type": "number"},
+        "resolution": {"type": "string", "enum": ["480p", "720p", "1080p"], "default": "480p"},
+        "nsfw_checker": {"type": "boolean"}
+      }
+    }
+  },
+  "grokimage": {
+    "kind": "video", "name": "Grok Imagine Image-to-Video", "docs": "https://docs.kie.ai/market/grok-imagine/image-to-video", "model": "grok-imagine/image-to-video",
+    "schema": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "image_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 7},
+        "task_id": {"type": "string", "maxLength": 100},
+        "index": {"type": "integer", "minimum": 0, "maximum": 1, "default": 0},
+        "prompt": {"type": "string"},
+        "mode": {"type": "string", "enum": ["fun", "normal", "spicy"], "default": "normal"},
+        "duration": {"type": "string"},
+        "resolution": {"type": "string", "enum": ["480p", "720p", "1080p"], "default": "480p"},
+        "aspect_ratio": {"type": "string", "enum": ["2:3", "3:2", "1:1", "16:9", "9:16"], "default": "16:9"},
+        "nsfw_checker": {"type": "boolean"}
+      }
+    }
+  },
+  "wantext": {
+    "kind": "video", "name": "Wan 2.6 Text-to-Video", "docs": "https://docs.kie.ai/market/wan/2-6-text-to-video", "model": "wan/2-6-text-to-video",
+    "schema": {
+      "type": "object", "required": ["prompt"], "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string", "maxLength": 5000},
+        "duration": {"type": "string", "enum": ["5", "10", "15"], "default": "5"},
+        "resolution": {"type": "string", "enum": ["720p", "1080p"]},
+        "multi_shots": {"type": "boolean", "default": false},
+        "nsfw_checker": {"type": "boolean"}
+      }
+    }
+  },
+  "wanimage": {
+    "kind": "video", "name": "Wan 2.6 Image-to-Video", "docs": "https://docs.kie.ai/market/wan/2-6-image-to-video", "model": "wan/2-6-image-to-video",
+    "schema": {
+      "type": "object", "required": ["prompt", "image_urls"], "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string", "maxLength": 5000},
+        "image_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 1},
+        "duration": {"type": "string", "enum": ["5", "10", "15"], "default": "5"},
+        "resolution": {"type": "string", "enum": ["720p", "1080p"], "default": "1080p"},
+        "multi_shots": {"type": "boolean", "default": false},
+        "nsfw_checker": {"type": "boolean"}
+      }
+    }
+  },
+  "wan": {
+    "kind": "video", "name": "Wan 2.6 Video-to-Video", "docs": "https://docs.kie.ai/market/wan/2-6-video-to-video", "model": "wan/2-6-video-to-video",
+    "schema": {
+      "type": "object", "required": ["prompt", "video_urls"], "additionalProperties": false,
+      "properties": {
+        "prompt": {"type": "string", "maxLength": 5000},
+        "video_urls": {"type": "array", "items": {"type": "string", "format": "uri"}, "maxItems": 3},
+        "duration": {"type": "string", "enum": ["5", "10"], "default": "5"},
+        "resolution": {"type": "string", "enum": ["720p", "1080p"]},
+        "multi_shots": {"type": "boolean", "default": false},
+        "nsfw_checker": {"type": "boolean"}
+      }
+    }
+  }
+}
