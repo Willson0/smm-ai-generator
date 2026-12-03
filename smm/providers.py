@@ -158,4 +158,4 @@ class Kie:
                 return value
         except (KeyError, IndexError, ValueError, TypeError):
             pass
-        raise ServiceError("Kie AI завершил задачу без ссылки на видео.")
+        raise ServiceError("Kie AI завершил задачу без ссылки на результат.")

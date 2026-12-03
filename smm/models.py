@@ -77,11 +77,3 @@ def payload(key, variant, kind, reference=None):
     elif key == "wan":
         inputs.update(duration=str(seconds), resolution="720p", video_urls=[reference], multi_shots=False, nsfw_checker=True)
     return {"model": MODELS[key].provider_id, "input": inputs}
-
-
-
-def voice_payload(text):
-    return {"model": "elevenlabs/text-to-speech-multilingual-v2", "input": {
-        "text": text, "language_code": "ru", "voice": "EXAVITQu4vr4xnSDxMaL",
-        "stability": 0.5, "similarity_boost": 0.75, "speed": 1.05,
-    }}

@@ -9,10 +9,11 @@ from .kie_repair import (
     MAX_REPAIRS, corrected_request, describe_failed_request, known_repair, may_repair_error, redact_provider_error, repair_options,
 )
 from .media import assemble_story, edit_video, extract_story_frame, prepare_reference, probe, review_strip, silent, social_media
-from .models import MODELS, compatible, duration, payload, voice_payload
+from .models import MODELS, compatible, duration, payload
 from .providers import ProviderRejected, ServiceError, download
 from .report import render
 from .story import DEFAULT_SCENES, archive, available_transitions, choose_model, narration_path, shot_for_agent, shot_path
+from .voice import voice_payload
 
 
 LOG = logging.getLogger(__name__)
@@ -186,21 +187,23 @@ class Pipeline:
                             task_id=previous.get("task_id"))
         edit = plan.pop("edit")
         note = plan.pop("note")
+        replace_voice = plan.pop("replace_voice", False)
         variant = {**original["variant"], **plan, "seconds": sum(shot["seconds"] for shot in shots), "shots": shots}
         needs_video = any(shot["action"] != "keep" for shot in shots)
         needs_voice = bool(variant.get("voiceover") and not silent(variant, edit))
         if variant.get("timed_narration") and not silent(variant, edit):
             saved = {track["scene"]: track["text"] for track in original.get("story_narration", []) if track["state"] == "ready"}
-            needs_voice = any(shot.get("narration") and shot["narration"] != saved.get(shot["source"]) for shot in shots)
+            needs_voice = any(shot.get("narration") and (replace_voice or shot["narration"] != saved.get(shot["source"]))
+                              for shot in shots)
         parent_voice = self.config.data / "sources" / parent["id"] / "voice.mp3"
-        if (needs_voice and not variant.get("timed_narration") and parent_voice.is_file()
+        if (needs_voice and not replace_voice and not variant.get("timed_narration") and parent_voice.is_file()
                 and variant["voiceover"] == original["variant"].get("voiceover")):
             await asyncio.to_thread(archive, parent_voice, workspace / "voice.mp3")
             needs_voice = False
         state = "confirm" if job["mode"] == "guided" and (needs_video or needs_voice) else "generate"
         self.storage.move(job, state, notify=state == "confirm", idea=original["idea"], variant=variant,
                           edit=edit, model=original["model"], kind="text", reference_name=None, revision_note=note,
-                          request=original.get("request"))
+                          request=original.get("request"), replace_voice=replace_voice)
 
     async def scene_request(self, job, shot, number):
         data = job["data"]
@@ -448,8 +451,47 @@ class Pipeline:
                     continue
                 tracks.append({"scene": number, "text": line, "after": after,
                                "start": start, "end": window["end"], "state": "new"})
+        if tracks:
+            requests = await self.voice_requests(job, tracks)
+            for track in tracks:
+                track["request"] = requests.get(track["scene"], voice_payload(track["text"]))
         self.storage.move(job, "story_voice" if tracks else "finish", story_narration=tracks,
                           story_review_notes=notes, variant=variant)
+
+    async def voice_requests(self, job, tracks, *, rejected=None, error=None):
+        data = job["data"]
+        brief = {"brief": data["text"], "idea": data["idea"]["title"], "tracks": [
+            {"scene": track["scene"], "text": track["text"], "seconds": round(track["end"] - track["start"], 2)}
+            for track in tracks
+        ]}
+        if rejected:
+            brief.update(previous_request=rejected, kie_error=redact_provider_error(str(error)))
+        requests = {}
+        try:
+            result = await self.codex.plan_voice(brief)
+            for plan in result["tracks"][:len(tracks)]:
+                try:
+                    scene = plan["scene"]
+                    line = next((track["text"] for track in tracks if track["scene"] == scene), None)
+                    if line and scene not in requests:
+                        requests[scene] = voice_payload(line, plan)
+                except (KeyError, TypeError, ValueError):
+                    LOG.warning("Некорректный план озвучки, задача %s", job["id"])
+        except (ServiceError, KeyError, TypeError):
+            LOG.warning("Режиссура озвучки недоступна, задача %s", job["id"])
+        return requests
+
+    async def submit_voice(self, job, track, request):
+        try:
+            return await self.kie.submit(request), request
+        except ProviderRejected as error:
+            if error.code not in {400, 422} or not may_repair_error(str(error)):
+                raise
+            requests = await self.voice_requests(job, [track], rejected=request, error=error)
+            corrected = requests.get(track["scene"], voice_payload(track["text"]))
+            if corrected == request:
+                raise
+            return await self.kie.submit(corrected), corrected
 
     async def story_voice(self, job):
         data = job["data"]
@@ -471,7 +513,7 @@ class Pipeline:
         elif track["state"] == "submitting":
             save(job, "skipped")
         elif track["state"] == "new":
-            if data.get("parent_id"):
+            if data.get("parent_id") and not data.get("replace_voice"):
                 scene = data["scenes"][track["scene"] - 1]
                 parent = self.storage.get(data["parent_id"])
                 saved = next((item for item in parent["data"].get("story_narration", [])
@@ -481,16 +523,19 @@ class Pipeline:
                     source = narration_path(self.config.data, parent["id"], saved["scene"])
                     if source.is_file():
                         await asyncio.to_thread(archive, source, target)
-                        save(job, "ready")
+                        save(job, "ready", request=saved.get("request"))
                         return
             if save(job, "submitting"):
                 current = self.storage.get(job["id"])
                 try:
-                    task_id = await self.kie.submit(voice_payload(track["text"]))
-                except ServiceError:
+                    request = track.get("request") or voice_payload(track["text"])
+                    task_id, request = await self.submit_voice(current, track, request)
+                except ServiceError as error:
+                    LOG.warning("Запуск озвучки, задача %s, сцена %s — %s",
+                                job["id"], track["scene"], redact_provider_error(str(error)))
                     save(current, "skipped")
                 else:
-                    save(current, "polling", delay=3, task_id=task_id, deadline=time.time() + 180)
+                    save(current, "polling", delay=3, task_id=task_id, request=request, deadline=time.time() + 180)
         elif time.time() >= track["deadline"]:
             save(job, "skipped")
         else:
@@ -511,17 +556,21 @@ class Pipeline:
                 save(job, "polling", delay=6)
 
     async def start_voice(self, job):
+        variant = job["data"]["variant"]
+        track = {"scene": 1, "text": variant["voiceover"], "start": 0, "end": variant["seconds"]}
+        requests = await self.voice_requests(job, [track])
+        request = requests.get(1, voice_payload(track["text"]))
         if not self.storage.move(job, "finish", voice_status="submitting"):
             return
         submitting = self.storage.get(job["id"])
         try:
-            task_id = await self.kie.submit(voice_payload(submitting["data"]["variant"]["voiceover"]))
+            task_id, request = await self.submit_voice(submitting, track, request)
         except ServiceError:
             self.storage.move(submitting, "finish", voice_status="unavailable",
                               voice_note="Kie не подтвердил запуск русской озвучки.")
         else:
             self.storage.move(submitting, "finish", delay=3, voice_status="polling",
-                              voice_task_id=task_id, voice_deadline=time.time() + 180)
+                              voice_task_id=task_id, voice_request=request, voice_deadline=time.time() + 180)
 
     async def poll_voice(self, job, workspace):
         data = job["data"]

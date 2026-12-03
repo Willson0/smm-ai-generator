@@ -20,6 +20,7 @@ from smm.providers import Kie, ProviderRejected, ServiceError
 from smm.report import application
 from smm.storage import Storage
 from smm.story import shot_path
+from smm.voice import VOICE_MODEL, voice_payload
 
 
 IDEA = {
@@ -35,6 +36,9 @@ VARIANT = {
     "seconds": 8, "audio": True, "trim_start": 0.1, "trim_end": 0.1,
 }
 MODELS = [{"key": "grok", "reason": "Нативный звук."}, {"key": "kling", "reason": "Движение камеры."}]
+VOICE_PLAN = {"scene": 2, "segments": [{"text": "[whispers] Кресло пустое.", "voice": "George"}],
+              "stability": 0.4, "similarity_boost": 0.8, "filter_preset_id": "", "background_noise_id": "",
+              "environment_id": "", "distance": None, "send_level": None, "pan": None}
 
 
 class Workflow(unittest.IsolatedAsyncioTestCase):
@@ -50,6 +54,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.codex = SimpleNamespace(
             research=AsyncMock(return_value=[IDEA, {**IDEA, "title": "Холодный кофе крупным планом"}]),
             prompts=AsyncMock(return_value=([VARIANT, {**VARIANT, "label": "Верхняя камера"}], MODELS, "hook")),
+            plan_voice=AsyncMock(return_value={"tracks": []}),
         )
         self.kie = SimpleNamespace(
             credits=AsyncMock(return_value=50), submit=AsyncMock(return_value="test-task"),
@@ -367,6 +372,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
                       {"scene": 2, "evidence_frame": 2, "narration": "Кресло пустое."}],
             "overlay": "Две чашки", "payoff": "", "notes": ["Вступительная реплика раскрывала финал."],
         })
+        self.codex.plan_voice.return_value = {"tracks": [VOICE_PLAN]}
         self.kie.submit.return_value = "voice-by-scene"
         self.kie.record.return_value = {"state": "success", "resultJson":
                                        '{"resultUrls":["https://example.org/voice.mp3"]}'}
@@ -381,7 +387,12 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["stage"], "done")
         self.assertEqual(len(self.codex.review_footage.await_args.args[1]), 2)
         self.kie.submit.assert_awaited_once()
-        self.assertEqual(self.kie.submit.await_args.args[0]["input"]["text"], "Кресло пустое.")
+        request = self.kie.submit.await_args.args[0]
+        self.assertEqual(request["model"], VOICE_MODEL)
+        self.assertEqual(request["input"]["text"], "[whispers] Кресло пустое.")
+        self.assertEqual(request["input"]["voice"], "George")
+        self.assertEqual(request["input"]["language_code"], "ru")
+        self.assertNotIn("speed", request["input"])
         [line] = job["data"]["video"]["voice_cues"]
         self.assertEqual(line["scene"], 2)
         self.assertGreater(line["start"], 3.75)
@@ -391,6 +402,28 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             samples = array("h", audio.readframes(audio.getnframes()))
         self.assertLess(max(map(abs, samples[:int(3.65 * 8000)])), 60)
         self.assertGreater(max(map(abs, samples[int(3.92 * 8000):int(4.2 * 8000)])), 500)
+
+    async def test_voice_retries_validation_rejection_with_corrected_dialogue(self):
+        track = {"scene": 2, "text": "Кресло пустое. Я вижу.", "start": 2, "end": 5}
+        job = self.store.create(11, 22, "auto", {"text": "Тихий разговор"})
+        self.store.move(job, "story_voice", idea=IDEA)
+        request = voice_payload(track["text"])
+        self.kie.submit.side_effect = [ProviderRejected("Invalid voice", 422), "corrected"]
+        segments = [{"text": "[whispers] Кресло пустое.", "voice": "George"},
+                    {"text": "Я вижу.", "voice": "Alice"}]
+        self.codex.plan_voice.return_value = {"tracks": [
+            {**VOICE_PLAN, "segments": segments, "environment_id": "small_room", "send_level": 0.2},
+        ]}
+        task, corrected = await self.pipeline.submit_voice(self.store.get(job["id"]), track, request)
+        self.assertEqual(task, "corrected")
+        self.assertEqual(corrected["input"]["dialogue"], segments)
+        self.assertEqual(corrected["input"]["audio_effects"], {"environment_id": "small_room", "send_level": 0.2})
+        self.assertNotIn("text", corrected["input"])
+        self.assertNotIn("voice", corrected["input"])
+        self.assertEqual(self.kie.submit.await_count, 2)
+        self.assertEqual(self.codex.plan_voice.await_args.args[0]["kie_error"], "Invalid voice")
+        with self.assertRaises(ValueError):
+            voice_payload("Дедушка здесь.", VOICE_PLAN)
 
     async def test_limits_command_shows_remaining_five_hour_usage(self):
         self.bot.codex = SimpleNamespace(limits=AsyncMock(return_value={

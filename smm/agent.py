@@ -13,6 +13,7 @@ from .models import MODELS
 from .process import run, tool_environment
 from .providers import ServiceError, https_url
 from .story import DEFAULT_SCENES, TRANSITIONS
+from .voice import EFFECT_RANGES, VOICE_EFFECTS, VOICES
 
 
 TEXT = {"type": "string"}
@@ -39,7 +40,7 @@ REVISION_SHOT = obj(**SHOT["properties"], source=INTEGER, action=TEXT, trim_in=N
 CARD = obj(text=TEXT, start=NUMBER, end=NUMBER, position=TEXT)
 REVISION = obj(shots=array(REVISION_SHOT), overlay=TEXT, payoff=TEXT, cards=array(CARD),
                caption=TEXT, voiceover=TEXT, timed_narration=BOOLEAN, style=TEXT, edit=TEXT, muted=BOOLEAN,
-               audio=BOOLEAN, note=TEXT)
+               audio=BOOLEAN, replace_voice=BOOLEAN, note=TEXT)
 VARIANT = obj(label=TEXT, prompt=TEXT, caption=TEXT, overlay=TEXT, payoff=TEXT, voiceover=TEXT, style=TEXT,
               seconds={"type": "integer"},
               audio=BOOLEAN, trim_start=NUMBER, trim_end=NUMBER, shots=array(SHOT))
@@ -48,6 +49,10 @@ MODEL_OPTION = obj(key=TEXT, reason=TEXT)
 PROMPTS = obj(variants=array(VARIANT), models=array(MODEL_OPTION), edit=TEXT)
 FOOTAGE_REVIEW = obj(shots=array(obj(scene=INTEGER, evidence_frame=INTEGER, narration=TEXT)),
                      overlay=TEXT, payoff=TEXT, notes=array(TEXT))
+VOICE_PLANS = obj(tracks=array(obj(
+    scene=INTEGER, segments=array(obj(text=TEXT, voice=TEXT)), stability=NUMBER, similarity_boost=NUMBER,
+    **dict.fromkeys(VOICE_EFFECTS, TEXT), **dict.fromkeys(EFFECT_RANGES, {"type": ["number", "null"]}),
+)))
 
 
 def text(value, limit):
@@ -100,7 +105,8 @@ class Codex:
             schema_path.write_text(json.dumps(schema), encoding="utf-8")
             command = [
                 *self.command(), "-a", "never", "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
-                "--sandbox", "read-only", "-c", 'web_search="live"' if web else 'web_search="disabled"',
+                "--sandbox", "read-only", "-c", 'model_reasoning_effort="medium"',
+                "-c", 'web_search="live"' if web else 'web_search="disabled"',
                 "--output-schema", str(schema_path), "--output-last-message", str(result),
             ]
             if self.model:
@@ -177,7 +183,8 @@ class Codex:
             "overlay — хук до 40 знаков по-русски, payoff — финальная подсказка или результат до 40 знаков "
             "по-русски, отличающийся от хука. Монтаж наложит оба текста сам. "
             "Общий voiceover оставляй пустым. Речь только внутри сцены в поле narration. "
-            "Одна короткая русская реплика, если она добавляет смысл. Не пересказывай предыдущие или будущие сцены. "
+            "Если пользователь просит озвучку, заложи короткие живые русские реплики в подходящих сценах. "
+            "В остальных случаях добавляй реплику, когда она добавляет смысл. Не пересказывай соседние сцены. "
             "after — доля сцены от 0.1 до 0.9, когда ключевое действие уже видно и реплика может начаться. "
             "beat — конкретное видимое действие, которое меняет ситуацию и логически приводит к следующей сцене. "
             "caption — разговорная русская подпись до 280 знаков, одна естественная поисковая фраза по теме "
@@ -279,6 +286,7 @@ class Codex:
             "Для покадровой озвучки из montage.timed_narration сохраняй beat, narration и after исходных сцен, "
             "если менеджер не просит менять речь. Если правка просит синхронизировать старую озвучку с кадрами, "
             "установи timed_narration=true и разложи реплики по сценам, а общий voiceover оставь пустым. "
+            "replace_voice=true только при явной просьбе изменить тембр, актёрскую подачу, эффект или заново озвучить реплики. "
             "В остальных случаях сохрани режим из montage.timed_narration. "
             "style: dynamic, natural, product. edit: hook, clean или mute. note коротко объясняет план менеджеру.",
             brief, REVISION, images,
@@ -314,7 +322,7 @@ class Codex:
                     cards.append({"text": copy, "start": start, "end": end, "position": card["position"]})
             return {**values, "style": style, "edit": edit, "audio": result["audio"] is True,
                     "muted": result["muted"] is True, "timed_narration": result["timed_narration"] is True,
-                    "cards": cards, "shots": shots}
+                    "replace_voice": result.get("replace_voice") is True, "cards": cards, "shots": shots}
         except (KeyError, TypeError, ValueError, OverflowError):
             raise ServiceError("Codex вернул неполный план правок. Уточните, что изменить в ролике.") from None
 
@@ -330,6 +338,21 @@ class Codex:
             "Проверь, не выдаёт ли overlay финал и соответствует ли payoff последним кадрам. При необходимости "
             "замени безопасной фразой или верни пустую строку. В notes объясни видимые несостыковки по-русски.",
             brief, FOOTAGE_REVIEW, images,
+        )
+
+    async def plan_voice(self, brief):
+        return await self.ask(
+            "Ты режиссёр русской озвучки ElevenLabs v4. Для каждой входной сцены подготовь один запрос, "
+            "подбери голос под роль, возраст и тон. Для одного персонажа или рассказчика сохраняй один голос "
+            "между сценами. Если в реплике явно два говорящих, разбей её на segments с отдельными голосами. "
+            "Дословно сохрани одобренный текст, включая пунктуацию. Например, короткий шёпот можно пометить "
+            "[whispers], вздох [sighs]. Используй ремарки с учётом доступных секунд, без лишних пауз. "
+            "Речь чистая и близкая по умолчанию. Эффекты используй только для сюжетного источника звука, "
+            "например звонка или старого радио. Для отключённых текстовых эффектов верни пустую строку, "
+            "для отключённых числовых эффектов null. stability и similarity_boost от 0 до 1. "
+            "Если указаны предыдущий запрос и ошибка Kie, исправь вызвавшие отказ параметры и сохрани текст. "
+            "Перевод, пересказ, новые реплики и изменение порядка слов запрещены.",
+            {**brief, "voices": VOICES, "audio_effects": VOICE_EFFECTS, "effect_ranges": EFFECT_RANGES}, VOICE_PLANS,
         )
 
     async def limits(self):
