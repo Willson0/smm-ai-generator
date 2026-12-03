@@ -444,6 +444,58 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             "from": {"id": 22}, "chat": {"id": 11}, **message,
         }})
 
+    async def studio_press(self, update_id, label):
+        rows = self.telegram.send.await_args.args[2]
+        selected = next(button for row in rows for button in row if button["text"].startswith(label))
+        await self.bot.update({"update_id": update_id, "callback_query": {
+            "id": str(update_id), "from": {"id": 22}, "message": {"chat": {"id": 11}},
+            "data": selected["callback_data"],
+        }})
+
+    async def test_video_studio_buttons_keep_exact_duration_and_frame(self):
+        await self.studio_update(1, text="/video kling4 Камера приближается к герою")
+        await self.studio_update(2, photo=[{"file_id": "frame", "file_size": 1024}])
+        await self.studio_update(3, text="/params")
+        await self.studio_press(4, "Длительность")
+        await self.studio_press(5, "Другое число")
+        await self.studio_press(6, "1")
+        await self.studio_press(7, "2")
+        await self.studio_press(8, "Сохранить число")
+        await self.studio_press(9, "Материалы и кадры")
+        await self.studio_press(10, "Начальный кадр")
+        await self.studio_press(11, "image.jpg")
+        await self.studio_update(12, text="Герой поднимает руку")
+        await self.studio_press(13, "Проверить и запустить")
+        [job] = self.store.recent(11, 22)
+        self.assertEqual(job["data"]["studio_inputs"]["duration"], 12)
+        self.assertEqual(job["data"]["studio_inputs"]["first_frame_url"], "@file1")
+        self.assertEqual(job["data"]["studio_inputs"]["prompt"], "Герой поднимает руку\nИспользуй материалы: @first_frame")
+        self.assertIn("Начальный кадр · image.jpg", self.telegram.send.await_args.args[1])
+        self.kie.submit.assert_not_awaited()
+
+    async def test_audio_studio_buttons_build_dialogue_from_text_and_voice_selection(self):
+        await self.studio_update(1, text="/audio")
+        await self.studio_update(2, text="/params")
+        await self.studio_press(3, "Реплики диалога")
+        await self.studio_press(4, "Добавить")
+        await self.studio_press(5, "Текст озвучки")
+        await self.studio_press(6, "Отправить текст")
+        await self.studio_update(7, text="Привет!")
+        await self.studio_press(8, "Голос")
+        await self.studio_press(9, "Alice")
+        await self.studio_press(10, "Назад")
+        await self.studio_press(11, "Добавить")
+        await self.studio_press(12, "Голос")
+        await self.studio_press(13, "Adam")
+        await self.studio_press(14, "Текст озвучки")
+        await self.studio_press(15, "Отправить текст")
+        await self.studio_update(16, text="Как дела?")
+        await self.studio_update(17, text="/render")
+        [job] = self.store.recent(11, 22)
+        self.assertEqual(job["data"]["studio_inputs"], {"language_code": "ru", "dialogue": [
+            {"text": "Привет!", "voice": "Alice"}, {"text": "Как дела?", "voice": "Adam"},
+        ]})
+
     async def test_audio_studio_preserves_settings_and_suno_downloads_all_tracks(self):
         await self.studio_update(1, text="/audio suno")
         await self.studio_update(2, text='{"model":"V6","custom_mode":true,"instrumental":false,'

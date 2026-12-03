@@ -174,21 +174,6 @@ def uploaded_slots(inputs):
     return sorted(slots)
 
 
-def parameter_lines(schema, prefix=""):
-    required = schema.get("required", [])
-    for name, spec in schema.get("properties", {}).items():
-        key = f"{prefix}{name}"
-        options = spec.get("enum")
-        label = " / ".join(map(str, options)) if options else spec.get("type", "см. документацию")
-        if "minimum" in spec and "maximum" in spec:
-            label = f"{label} {spec['minimum']}–{spec['maximum']}"
-        if "default" in spec and not isinstance(spec["default"], (dict, list)):
-            label = f"{label} · по умолчанию {json.dumps(spec['default'], ensure_ascii=False)}"
-        yield f"{key} — {label}" + (" · обязательно" if name in required else "")
-        yield from parameter_lines(spec, key + ".")
-        yield from parameter_lines(spec.get("items", {}), key + "[].")
-
-
 def result_urls(record, model):
     try:
         if model == "suno" and record.get("response"):

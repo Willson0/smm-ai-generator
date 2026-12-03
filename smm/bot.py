@@ -1,11 +1,11 @@
 import asyncio
-import json
 import logging
 import re
 import time
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .kie_repair import known_repair
@@ -15,10 +15,12 @@ from .providers import ProviderRejected, ServiceError, https_url
 from .storage import WAITING
 from .story import DEFAULT_SCENES, TRANSITIONS
 from .studio import (
-    CATALOG, DEFAULT_STUDIO_MODEL, MAX_MATERIALS, MAX_SETTINGS_BYTES, STUDIO_MODES, parameter_lines,
-    public_parameters, quick_references, request_for, settings_json, telegram_material, text_settings,
+    CATALOG, DEFAULT_STUDIO_MODEL, MAX_MATERIALS, MAX_SETTINGS_BYTES, MODEL_VALIDATOR, STUDIO_MODES,
+    quick_references, request_for, settings_json, telegram_material, text_settings,
 )
 
+from .studio_menu import (add_reference_tags, at, field_name, initial_inputs, menu as settings_menu, numeric_value,
+                          primary_field, schema_at, summary_lines, write_value)
 
 LOG = logging.getLogger(__name__)
 URL_PATTERN = re.compile(r"https://[^\s<>]+", flags=re.IGNORECASE)
@@ -147,7 +149,7 @@ class Bot:
         elif command in {"/audio", "/video", "/montage"}:
             await self.open_studio(chat, thread, studio_key, command[1:], arg)
         elif command == "/params":
-            await self.studio_parameters(chat, thread, self.store.setting(studio_key))
+            await self.studio_parameters(chat, thread, studio_key)
         elif command == "/render":
             await self.queue_studio(chat, sender, thread, studio_key, update["update_id"])
         elif command == "/cancel":
@@ -271,6 +273,7 @@ class Bot:
         )
 
     async def open_studio(self, chat, thread, key, kind, value="", *, model=None):
+        self.store.put(f"{key}:screen", None)
         previous = self.store.setting(key) or {}
         draft = (previous.copy() if model and previous.get("kind") == kind
                  else {"kind": kind, "materials": [], "text": ""})
@@ -288,35 +291,97 @@ class Bot:
         selected = model or DEFAULT_STUDIO_MODEL[kind]
         if draft.get("model") != selected:
             draft.pop("input", None)
+            draft.pop("button_settings", None)
+        draft.pop("waiting", None)
         draft["model"] = selected
         if value:
             draft["text"] = value[:12000]
         self.store.put(key, draft)
-        options = [button(("✓ " if item == selected else "") + info["name"], f"studio:model:{item}")
-                   for item, info in CATALOG.items() if info["kind"] == kind]
-        if not value and not model:
-            rows = [options[index:index + 2] for index in range(0, len(options), 2)]
-        else:
-            rows = [[button("Выбрать модель", f"studio:models:{kind}")]]
+        rows = [[button("Выбрать модель", f"studio:models:{kind}")]]
         await self.telegram.send(chat, f"{STUDIO_MODES[kind]} · {CATALOG[selected]['name']}\n\n"
-                                 "Пришлите текст и файлы, затем нажмите «Проверить и запустить». "
-                                 "Для точного управления пришлите JSON сообщением или файлом .json.",
-                                 [*rows, [button("Параметры", "studio:params"), button("Проверить и запустить", "studio:render")]], thread)
+                                 "Пришлите текст и, если нужны, файлы. Откройте настройки, чтобы выбрать параметры.",
+                                 [*rows, [button("Настройки", "studio:params"), button("Проверить и запустить", "studio:render")]], thread)
 
-    async def studio_parameters(self, chat, thread, draft):
+    async def studio_parameters(self, chat, thread, key, path=(), page=0, keypad=None, *, message_id=None):
+        draft = self.store.setting(key)
         if not draft or not draft.get("model"):
             await self.telegram.send(chat, "Сначала откройте /audio или /video и выберите модель.", thread=thread)
             return
-        name = draft["model"]
-        model = CATALOG[name]
-        lines = list(parameter_lines(model["schema"]))
-        sample = draft.get("input") or text_settings(name, draft["text"][:150] or "Пример текста")
-        for offset in range(0, len(lines), 16):
-            await self.telegram.send(chat, f'{model["name"]} · параметры\n' + "\n".join(lines[offset:offset + 16]), thread=thread)
-        message = ("Пришлите объект JSON. Укажите @file1, @file2 и т. д. в полях для загруженных референсов. "
-                   "Используйте точные типы из документации. Текущий набросок:\n"
-                   + json.dumps(sample, ensure_ascii=False, indent=2)[:2500] + f'\n\n{model["docs"]}')
-        await self.telegram.send(chat, message, thread=thread)
+        if draft.pop("waiting", None):
+            self.store.put(key, draft)
+        title, rows = settings_menu(draft, path, page, keypad)
+        if not path:
+            rows.append([("Проверить и запустить", ["render"])])
+        await self.studio_screen(chat, thread, key, title, rows, message_id)
+
+    async def studio_screen(self, chat, thread, key, title, rows, message_id=None):
+        token = uuid4().hex[:12]
+        actions, keyboard = [], []
+        for row in rows:
+            keys = []
+            for label, action in row:
+                keys.append(button(label[:64], f"studio:pick:{token}:{len(actions)}"))
+                actions.append(action)
+            if keys:
+                keyboard.append(keys)
+        self.store.put(f"{key}:screen", {"token": token, "actions": actions})
+        if message_id:
+            try:
+                await self.telegram.call("editMessageText", chat_id=chat, message_id=message_id, text=title,
+                                         reply_markup={"inline_keyboard": keyboard})
+                return
+            except ServiceError:
+                pass
+        await self.telegram.send(chat, title, keyboard, thread)
+
+    async def studio_pick(self, chat, owner, thread, key, token, index, message_id, update_id):
+        screen = self.store.setting(f"{key}:screen") or {}
+        draft = self.store.setting(key)
+        if not draft or screen.get("token") != token or not 0 <= index < len(screen["actions"]):
+            await self.telegram.send(chat, "Откройте актуальные настройки через /params.", thread=thread)
+            return
+        action, *args = screen["actions"][index]
+        if action == "render":
+            await self.queue_studio(chat, owner, thread, key, update_id)
+            return
+        path, *args = args
+        draft.pop("waiting", None)
+        inputs = initial_inputs(draft)
+        if action == "add":
+            path = [*path, len(at(inputs, path) or [])]
+        elif action == "text":
+            draft["waiting"] = path
+            self.store.put(key, draft)
+            field = next(part for part in reversed(path) if isinstance(part, str))
+            instruction = "Пришлите ссылку HTTPS." if field.endswith(("_url", "_urls")) else "Пришлите значение сообщением."
+            await self.studio_screen(chat, thread, key, f"{field_name(path)}\n\n{instruction}",
+                                     [[("Назад", ["open", path])]], message_id)
+            return
+        elif action in {"set", "remove", "apply"}:
+            value = args[0] if args else None
+            if action == "apply":
+                spec = schema_at(CATALOG[draft["model"]]["schema"], path)
+                try:
+                    value = numeric_value(value, spec)
+                    if not MODEL_VALIDATOR(spec).is_valid(value):
+                        raise ValueError
+                except ValueError:
+                    title, rows = settings_menu(draft, path, keypad=args[0])
+                    await self.studio_screen(chat, thread, key, title + "\nПроверьте число и допустимый диапазон.",
+                                             rows, message_id)
+                    return
+            write_value(inputs, path, value, remove=action == "remove")
+            if action != "remove" and path in (["first_frame_url"], ["last_frame_url"]) and draft["model"] in {
+                "seedance25", "seedance25flash",
+            }:
+                inputs["aspect_ratio"] = "adaptive"
+            draft["input"] = inputs
+            draft["button_settings"] = True
+            path = path[:-1]
+        self.store.put(key, draft)
+        await self.studio_parameters(chat, thread, key, path,
+                                     page=args[0] if action == "open" and args else 0,
+                                     keypad=args[0] if action == "number" else None, message_id=message_id)
 
     async def studio_message(self, chat, thread, key, draft, message, update_id):
         document = message.get("document") or {}
@@ -338,7 +403,7 @@ class Bot:
                 material = None
             else:
                 material = telegram_material(message)
-                if draft["kind"] != "montage" and text.startswith(("{", "```")):
+                if draft["kind"] != "montage" and not draft.get("waiting") and text.startswith(("{", "```")):
                     if text.startswith("```") and text.endswith("```"):
                         text = text.partition("\n")[2][:-3].strip()
                     settings = settings_json(text)
@@ -351,20 +416,51 @@ class Bot:
                 if len(draft["materials"]) >= MAX_MATERIALS:
                     raise ServiceError(f"В одном задании доступно до {MAX_MATERIALS} файлов.")
                 draft["materials"].append(material)
+            waiting = draft.get("waiting")
+            if waiting and text and not material and settings is None:
+                field = next(part for part in reversed(waiting) if isinstance(part, str))
+                if field.endswith(("_url", "_urls")) and not https_url(text):
+                    raise ServiceError("Пришлите ссылку, которая начинается с https://.")
+                inputs = initial_inputs(draft)
+                spec = schema_at(CATALOG[draft["model"]]["schema"], waiting)
+                if not MODEL_VALIDATOR(spec).is_valid(text):
+                    raise ServiceError(f"{field_name(waiting)} · проверьте длину и формат значения.")
+                write_value(inputs, waiting, text)
+                draft["input"] = inputs
+                draft["button_settings"] = True
+                draft.pop("waiting", None)
+                with self.store.transaction():
+                    self.store.set(key, draft)
+                    self.store.set("offset", update_id + 1)
+                await self.studio_parameters(chat, thread, key, waiting[:-1])
+                return
             if settings is not None:
                 draft["input"] = settings
+                draft.pop("waiting", None)
+                draft.pop("button_settings", None)
             elif text:
                 draft["text"] = text[:12000] if draft["kind"] != "montage" else text[:5000]
-                draft.pop("input", None)
+                if "input" in draft:
+                    primary = primary_field(draft["model"])
+                    if primary == "dialogue":
+                        dialogue = draft["input"].setdefault("dialogue", text_settings(draft["model"], text)["dialogue"])
+                        if dialogue:
+                            dialogue[0]["text"] = text
+                    else:
+                        draft["input"][primary] = text
             if not (material or text or settings is not None):
                 return
             with self.store.transaction():
                 self.store.set(key, draft)
+                self.store.set(f"{key}:screen", None)
                 self.store.set("offset", update_id + 1)
             name = f"Материал @file{len(draft['materials'])} · {material['name']}" if material else (
                 "Параметры сохранены." if settings is not None else "Промпт сохранён.")
             label = "Смонтировать" if draft["kind"] == "montage" else "Проверить и запустить"
-            await self.telegram.send(chat, name, [[button(label, "studio:render")]], thread)
+            actions = [button(label, "studio:render")]
+            if draft["kind"] != "montage":
+                actions.insert(0, button("Настройки", "studio:params"))
+            await self.telegram.send(chat, name, [actions], thread)
         except ServiceError as error:
             await self.telegram.send(chat, str(error), thread=thread)
 
@@ -383,16 +479,24 @@ class Bot:
                 inputs = draft.get("input")
                 if inputs is None:
                     if not draft["text"]:
-                        raise ServiceError("Пришлите промпт, текст для озвучки или JSON с параметрами.")
+                        raise ServiceError("Пришлите описание или текст для озвучки.")
                     inputs = quick_references(model, text_settings(model, draft["text"]), draft["materials"])
+                elif model in {"eleven4", "eleven4turbo"} and inputs.get("dialogue"):
+                    inputs = {field: value for field, value in inputs.items() if field not in {"text", "voice"}}
                 request_for(model, inputs, draft["materials"])
+                if draft.get("button_settings"):
+                    tagged = add_reference_tags(model, inputs)
+                    if tagged != inputs:
+                        request_for(model, tagged, draft["materials"])
+                    inputs = tagged
                 brief.update(studio_model=model, studio_inputs=inputs)
             with self.store.transaction():
                 job = self.store.insert(chat, owner, kind, brief, update_id)
                 self.store.set(key, None)
             await self.show(job)
         except ServiceError as error:
-            await self.telegram.send(chat, str(error), thread=thread)
+            rows = [[button("Открыть настройки", "studio:params")]] if draft and draft.get("model") else None
+            await self.telegram.send(chat, str(error), rows, thread)
 
     async def request_edit(self, chat, owner, thread, key, prefix, instruction, update_id):
         if not re.fullmatch(r"[0-9a-f]{8,32}", prefix):
@@ -449,7 +553,9 @@ class Bot:
                         if info["kind"] == values[2]]
                 await self.telegram.send(chat, "Выберите модель.", rows, thread)
             elif action == "params":
-                await self.studio_parameters(chat, thread, self.store.setting(key))
+                await self.studio_parameters(chat, thread, key, message_id=message.get("message_id"))
+            elif action == "pick" and len(values) == 4 and values[3].isascii() and values[3].isdigit():
+                await self.studio_pick(chat, sender, thread, key, values[2], int(values[3]), message.get("message_id"), update_id)
             elif action == "render":
                 await self.queue_studio(chat, sender, thread, key, update_id)
             return
@@ -520,7 +626,7 @@ class Bot:
             self.store.set(key, draft)
             self.store.set("offset", update_id + 1)
         await self.telegram.call("answerCallbackQuery", callback_query_id=query_id)
-        await self.studio_parameters(job["chat"], thread, draft)
+        await self.studio_parameters(job["chat"], thread, key)
 
     def select(self, job, expected, value):
         stage, data = job["stage"], job["data"]
@@ -723,7 +829,7 @@ class Bot:
             lines.append(CATALOG[model]["name"])
         rows = []
         if stage == "media_confirm":
-            params = json.dumps(public_parameters(data["studio_inputs"]), ensure_ascii=False, indent=2)
+            params = "\n".join(summary_lines(data["studio_inputs"], data["materials"]))
             lines.extend([params[:3050], "Отправка создаст платное задание Kie AI."])
             rows.append([button("Подтвердить генерацию", choice(job, "run"))])
             rows.append([button("Изменить параметры", choice(job, "settings"))])
