@@ -1,6 +1,6 @@
 import re
 
-from .studio import ASSET, CATALOG, MODEL_VALIDATOR, text_settings
+from .studio import ASSET, CATALOG, KIE_V4_MODELS, MODEL_VALIDATOR, VOICE_IDS, text_settings
 from .voice import VOICES
 
 
@@ -49,7 +49,6 @@ VALUES = {
     "tunnel": "Тоннель", "street": "Улица", "valley": "Долина", "forest": "Лес",
     "sdr": "SDR", "hdr": "HDR", "9:16": "9:16 · вертикально", "16:9": "16:9 · горизонтально", "1:1": "1:1 · квадрат",
 }
-VOICE_IDS = dict(zip(CATALOG["eleven2"]["schema"]["properties"]["voice"]["enum"], VOICES, strict=True))
 PAGE_SIZE = 8
 
 
@@ -153,7 +152,7 @@ def options_for(spec, field, model, materials):
         return spec["enum"]
     if spec.get("type") == "boolean":
         return [True, False]
-    if field == "voice" and model in {"eleven4", "eleven4turbo"}:
+    if field == "voice" and model in KIE_V4_MODELS:
         return VOICES
     if field == "language_code" and "enum" not in spec:
         return ("ru", "en", "es", "fr", "de", "it", "pt", "uk", "zh", "ja", "ko", "ar", "tr")
@@ -239,10 +238,10 @@ def menu(draft, path, page=0, keypad=None):
                    for item in options]
         if kind in {"number", "integer"} and "enum" not in spec:
             rows.append([("Другое число", ["number", path, ""])])
-        if kind == "string" and "enum" not in spec:
+        if field == "voice" and model in KIE_V4_MODELS:
+            title += "\n\nВыберите один из встроенных голосов Kie AI."
+        elif kind == "string" and "enum" not in spec:
             label = "Вставить ссылку" if field.endswith(("_url", "_urls")) else "Отправить текст"
-            if field == "voice":
-                label = "Указать другой голос"
             rows.append([(label, ["text", path])])
             if field.endswith(("_url", "_urls")):
                 title += "\n\nПришлите файл в чат, чтобы выбрать его здесь."

@@ -496,6 +496,22 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             {"text": "Привет!", "voice": "Alice"}, {"text": "Как дела?", "voice": "Adam"},
         ]})
 
+    async def test_kie_studio_rejects_library_voices_before_submission(self):
+        unknown = "NOpBlnGInO9m6vDvFkFC"
+        for model in ("eleven4", "eleven4turbo"):
+            for inputs in ({"text": "Привет!", "voice": unknown},
+                           {"dialogue": [{"text": "Привет!", "voice": unknown}]}):
+                with self.assertRaisesRegex(ServiceError, "20 встроенных голосов"):
+                    request_for(model, inputs, [])
+            inputs = {"text": "Привет!", "voice": "EXAVITQu4vr4xnSDxMaL"}
+            self.assertEqual(request_for(model, inputs, [])["input"], inputs)
+        await self.studio_update(1, text="/audio")
+        await self.studio_update(2, text=f'{{"text":"Привет!","voice":"{unknown}"}}')
+        await self.studio_update(3, text="/render")
+        self.assertIn("20 встроенных голосов", self.telegram.send.await_args.args[1])
+        self.assertEqual(self.store.recent(11, 22), [])
+        self.kie.submit.assert_not_awaited()
+
     async def test_audio_studio_preserves_settings_and_suno_downloads_all_tracks(self):
         await self.studio_update(1, text="/audio suno")
         await self.studio_update(2, text='{"model":"V6","custom_mode":true,"instrumental":false,'

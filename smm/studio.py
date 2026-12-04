@@ -6,9 +6,12 @@ from pathlib import Path
 from jsonschema import Draft202012Validator, ValidationError, validators
 
 from .providers import ServiceError, https_url
+from .voice import VOICES
 
 
 CATALOG = json.loads(Path(__file__).with_name("studio_catalog.json").read_text(encoding="utf-8"))
+VOICE_IDS = dict(zip(CATALOG["eleven2"]["schema"]["properties"]["voice"]["enum"], VOICES, strict=True))
+KIE_V4_MODELS = {"eleven4", "eleven4turbo"}
 STUDIO_MODES = {"audio": "Генерация аудио", "video": "Генерация видео", "montage": "Монтаж по промпту"}
 DEFAULT_STUDIO_MODEL = {"audio": "eleven4", "video": "seedance25"}
 ASSET = re.compile(r"@file([1-9][0-9]?)\Z")
@@ -153,8 +156,13 @@ def request_for(model, inputs, materials, uploads=None):
                  .iter_errors(expanded), None)
     if error:
         raise ServiceError(validation_message(error))
-    if model in {"eleven4", "eleven4turbo"} and not (inputs.get("dialogue") or (inputs.get("text") and inputs.get("voice"))):
-        raise ServiceError("Для одной реплики укажите text и voice. Для диалога заполните dialogue.")
+    if model in KIE_V4_MODELS:
+        dialogue = expanded.get("dialogue")
+        if not (dialogue or (expanded.get("text") and expanded.get("voice"))):
+            raise ServiceError("Для озвучки добавьте текст и выберите голос. Для диалога добавьте реплики.")
+        for line in dialogue or [expanded]:
+            if line["voice"] not in VOICES and line["voice"] not in VOICE_IDS:
+                raise ServiceError("Kie AI принимает 20 встроенных голосов. Выберите голос из списка в настройках.")
     if model in {"seedance25", "seedance25flash"} and (inputs.get("first_frame_url") or inputs.get("last_frame_url")):
         if inputs.get("aspect_ratio", "adaptive") != "adaptive":
             raise ServiceError("Для первого или последнего кадра Seedance 2.5 установите aspect_ratio: adaptive.")
